@@ -1,29 +1,43 @@
 # Gallery for Windows
 
-A fast, modern, native photo gallery and viewer for Windows 10/11, built with **WPF on .NET 8**. Think of the Apple Photos look and feel, but local, light on RAM, and it never uploads or modifies your pictures.
+A fast, tiny, native photo gallery and viewer for Windows 10 and 11, written in **Rust**. It looks and feels like a modern photo app, but it is local only: it starts in a fraction of a second, uses very little memory, uses no CPU while idle, and never uploads or changes your pictures.
 
-![Library, light theme](docs/screenshots/01-library-light.png)
+<p align="center"><img src="docs/screenshots/00-hero-macbook.png" alt="Gallery on a laptop, light theme" width="820"></p>
+
+## Why v3.0.0
+
+Gallery was rewritten from scratch in Rust (Win32 + Direct2D, no browser or .NET runtime). On the author's PC:
+
+| | v1 (Electron) | v2 (WPF) | **v3 (Rust)** |
+| --- | --- | --- | --- |
+| Installed app size | ~230 MB | ~140 MB | **~1 MB** |
+| Time to first photos | slow | ~1 s | **~0.15 s** |
+| Idle CPU | low | low | **none** |
 
 ## Features
 
-- **Library views:** Years, Months, Days and All Photos, plus Favorites, Recents, Screenshots, Animated, Albums (one per library folder) and Hidden.
-- **Lightbox:** arrow-key navigation, filmstrip, zoom, slideshow, photo info, Show in Explorer.
-- **Rotate** photos (`R` / `Shift+R`). Rotation is remembered and the original file is untouched.
-- **Built-in editor:** Adjust (exposure, brightness, highlights, shadows, contrast, black point, colour, black & white, sharpen, vignette), Filters and Crop. Saving creates a copy named `name (edited)`; the original is never changed.
-- **Safe delete:** `Delete` moves photos to the Recycle Bin, `Shift+Delete` deletes permanently (with a confirmation). Works on multi-selection.
-- Light, Dark and Auto (follows Windows) themes, thumbnail size slider and search (`Ctrl+F`).
-- Opens JPG, PNG, GIF, WebP, BMP, ICO, AVIF, SVG, and HEIC/HEIF and TIFF via the Windows imaging codecs.
-- Registers as an **Open with** handler for common image types on Windows 11.
-- Low memory use: software rendering, an on-disk thumbnail cache and no browser runtime.
+- **Library views:** Years, Months, Days and All Photos, plus Favorites, Recents, Screenshots, Animated, one entry per library folder, Albums and Hidden.
+- **Fast thumbnails:** uses the same Windows thumbnail cache as Explorer, so big libraries fill the screen in about a second.
+- **Viewer:** step through photos with the arrow keys, filmstrip, zoom, slideshow, photo info, rotate (remembered, the file is never touched), Show in Explorer. Opening and stepping through photos is animated.
+- **Photo editor:** Adjust (exposure, brightness, highlights, shadows, contrast, black point, saturation, vibrance, warmth, tint, black and white, sharpen), Filters, Crop, rotate, flip and straighten. Saving writes a copy named `name (edited)`; the original is never changed.
+- **Organise without moving files:** favourites, albums and hiding. Right-click a photo for everything you can do with it: open, favourite, hide, add to album, share, show in Explorer, copy image or path, edit, set as desktop background and delete.
+- **Safer delete:** delete moves to the Recycle Bin, deleting several photos asks first, and a photo is never deleted permanently if the Recycle Bin can't take it (permanent delete is a separate, confirmed action).
+- **Smooth scrolling:** inertial wheel scrolling and a draggable scrollbar.
+- **Themes:** Match system, Light and 12 dark styles (Dark, Midnight, Graphite, OLED Black, Mocha, Forest, Aubergine, Arctic Night, Ocean, Crimson, Slate, Espresso), 16 accent colours and a Text size setting.
+- **Settings:** a two-pane page (Appearance, Library, Browsing, Viewer, Performance, About), pinned at the bottom of the sidebar next to **About Gallery**. Open it with `Ctrl+,`.
+- **Welcome tour** for first-time users and a full-height **What's New** sheet after an update.
+- Opens JPG, PNG, GIF, WebP, BMP, ICO, AVIF, SVG, and HEIC/HEIF and TIFF through the Windows imaging codecs (when the codec is installed).
+- Registers as an **Open with** handler for common image types.
 - Single instance: opening another image reuses the running window.
 
-| Dark theme | Days view |
+| Library | Months |
 | --- | --- |
-| ![Dark](docs/screenshots/02-library-dark.png) | ![Days](docs/screenshots/03-days.png) |
-| **Lightbox** | **Editor** |
-| ![Lightbox](docs/screenshots/05-lightbox.png) | ![Editor](docs/screenshots/07-editor.png) |
-
-*Screenshots use generated demo images, not real photos.*
+| ![Library](docs/screenshots/01-library.png) | ![Months](docs/screenshots/02-months.png) |
+| **Viewer** | **Right-click menu** |
+| ![Viewer](docs/screenshots/03-viewer.png) | ![Context menu](docs/screenshots/04-context-menu.png) |
+| **Settings** | **About** |
+| ![Settings](docs/screenshots/05-settings.png) | ![About](docs/screenshots/06-about.png) |
+*Screenshots use generated sample images, not real photos.*
 
 ## Keyboard shortcuts
 
@@ -34,67 +48,78 @@ A fast, modern, native photo gallery and viewer for Windows 10/11, built with **
 | `R` / `Shift+R` | Rotate clockwise / counter-clockwise |
 | `E` | Open editor |
 | `I` | Photo info |
-| `+` / `-` / `0` | Zoom in / out / reset |
 | `Delete` | Move to Recycle Bin |
 | `Shift+Delete` | Delete permanently (asks first) |
 | `Ctrl+A` | Select all |
 | `Ctrl+F` | Search |
-| `Esc` | Close lightbox / clear selection |
+| `Ctrl+,` | Settings |
+| `F5` | Refresh |
+| `Esc` | Close viewer / clear selection |
 
 ## Installation
 
-1. Download `Gallery-Setup-2.0.0.exe` from the [latest release](../../releases/latest).
-2. Run it and accept the administrator prompt (it installs to `C:\Program Files\Gallery` and registers file associations machine-wide).
-3. Start **Gallery** from the Start Menu or Desktop. On first launch use **+** next to *Albums* to add a folder; subfolders are scanned too.
+1. Download `Gallery-Setup-3.0.0.exe` from the [latest release](../../releases/latest).
+2. Run it and accept the administrator prompt. It installs to `C:\Program Files\Gallery` and registers Gallery for common image types.
+3. Start **Gallery** from the Start menu. Add folders with **+** next to *Folders* (subfolders are scanned too).
 
-Windows may show a SmartScreen warning because the installer is not code-signed: choose **More info -> Run anyway**.
+The installer is the app itself (about 1 MB). Windows may show a SmartScreen warning because it is not code-signed: choose **More info -> Run anyway**.
 
-If an older Electron build of Gallery is installed, the installer removes it first.
+Command line options: `--user` installs for the current user only (no administrator prompt), `--uninstall` removes it (add `--user` for a per-user install), `--silent` hides the dialogs.
+
+If the older WPF Gallery is installed, v3 replaces it in place and imports your folders, favourites, albums and settings.
 
 ## Uninstallation
 
-Use **Settings -> Apps -> Installed apps -> Gallery -> Uninstall**, or run `C:\Program Files\Gallery\Uninstall.exe`. This removes the app, shortcuts and registry entries.
+Use **Settings -> Apps -> Installed apps -> Gallery -> Uninstall**, or run the setup exe with `--uninstall`. This removes the app, shortcuts and registry entries.
 
-Your settings and thumbnail cache are left behind; delete them for a clean slate:
+Your settings and library index stay behind; delete them for a clean slate:
 
-- `%APPDATA%\GalleryWpf`
-- `%LOCALAPPDATA%\GalleryWpf`
+- `%APPDATA%\GalleryNative`
+- `%LOCALAPPDATA%\GalleryNative`
 
 ## Build from source
 
-Requirements: Windows, [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). [NSIS](https://nsis.sourceforge.io/) is only needed to build the installer.
+Requirements: Windows and the Rust stable toolchain (`x86_64-pc-windows-gnu`).
 
 ```powershell
-cd wpf
+cd app
 
-# run a debug build
-dotnet run -c Release
+# fast iteration build
+cargo build --profile fast
 
-# self-contained single-file exe (wpf\publish-sc\Gallery.exe)
-dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish-sc
-
-# installer (wpf\dist\Gallery-Setup-2.0.0.exe)
-makensis installer\gallery.nsi
+# shipping build (fat LTO, ~1 MB exe)
+cargo build --release
 ```
 
-Close any running `Gallery.exe` before building (the exe is locked while it runs).
+The release exe is `app\target\release\gallery.exe`. Copy it to `Gallery-Setup-<version>.exe` to get the installer (a file whose name contains "setup", or any copy run with `--install`, installs itself).
 
-Optional environment variables for development: `GALLERY_DATA` (use a separate settings folder) and `GALLERY_HW=1` (enable hardware rendering).
+Environment variables for development: `GALLERY_DATA=<dir>` uses a separate settings folder, `GALLERY_SW=1` forces the software renderer, and `GALLERY_VIEW="mode=months;theme=light;open=0"` opens the app in a given state (used for the screenshots).
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `wpf/` | Current app (WPF, .NET 8) and NSIS installer script |
-| `legacy-electron/` | The original Electron version (1.x), kept for reference |
+| `app/` | Current app: Rust, Win32 + Direct2D (v3.0.0) |
+| `legacy-wpf/` | The WPF / .NET 8 version (v2.0.0), kept for reference |
+| `legacy-electron/` | The original Electron version (v1.x), kept for reference |
 | `docs/screenshots/` | README screenshots |
 
-See [CHANGELOG.md](CHANGELOG.md) for history, from the Electron v1 to the WPF 2.0.0 rewrite.
+See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
 ## Privacy
 
-Gallery works entirely offline. It never uploads, and only writes to your photo folders when you explicitly save an edited copy or delete a photo.
+Gallery works entirely offline: no ads, no tracking, no accounts. It only writes to your photo folders when you explicitly save an edited copy or delete a photo.
 
 ## License
 
-[MIT](LICENSE). The Inter font is under the SIL Open Font License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
+
+## Credits
+
+Made by **[@gadgetcue](https://www.instagram.com/gadgetcue)**.
+
+- Instagram: [@gadgetcue](https://www.instagram.com/gadgetcue)
+- YouTube: [@gadgetcue](https://www.youtube.com/@gadgetcue)
+- Telegram: [@gadgetcue](https://t.me/gadgetcue)
+
+Gallery is free. If it saves you time, you can support the project with the UPI QR code on the app's **About Gallery** page.

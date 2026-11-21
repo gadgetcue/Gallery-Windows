@@ -1,0 +1,4 @@
+# Always link with the toolchain's own MinGW pieces, even if another MinGW
+# (e.g. WinLibs) is on PATH: its default manifest clashes with ours.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]
