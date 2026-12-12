@@ -1,4 +1,4 @@
-// Timing and the scripted performance run (GALLERY_PERF=<log file>). Also GALLERY_PROFILE=<log file>
+﻿// Timing and the scripted performance run (GALLERY_PERF=<log file>). Also GALLERY_PROFILE=<log file>
 // logs the first-frame time on a normal launch.
 use crate::app::{App, TIMER_PERF};
 use std::time::Instant;
@@ -82,6 +82,14 @@ pub fn test_view(a: &mut App) {
             }
             "cat" => crate::settings::set_cat(v.parse().unwrap_or(0)),
             "mode" => a.set_mode(v),
+            "layout" => a.set_layout(v),
+            "sort" => {
+                let (k, d) = v.split_once(',').unwrap_or((v, "1"));
+                a.s.sort = k.to_string();
+                a.s.sort_desc = d == "1";
+                a.list_dirty = true;
+            }
+            "sidescroll" => a.side_sc.to = v.parse().unwrap_or(0.0),
             "view" => a.set_view(v),
             "zoom" => a.set_zoom(v.parse().unwrap_or(220.0)),
             "sidebar" => a.s.sidebar = v == "1",
@@ -108,6 +116,11 @@ pub fn test_view(a: &mut App) {
                 }
             }
             "pop" => a.theme_pop = v == "1",
+            "tbedit" => crate::toolbar::enter_edit(a),
+            "toolbar" => {
+                a.tb.groups = crate::toolbar::parse(v);
+                crate::toolbar::apply_edit_vis(a);
+            }
             "about" => crate::about::open(a),
             "settings" => crate::settings::open(a),
             "whatsnew" => crate::whatsnew::open(a),

@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SHChangeNotify, ShellExecuteExW, Sh
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, IDYES, SW_SHOWNORMAL};
 
 const VER: &str = env!("CARGO_PKG_VERSION");
-const EXTS: &[&str] = &[".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".apng", ".gif", ".webp", ".bmp", ".dib", ".ico", ".avif", ".heic", ".heif", ".tif", ".tiff"];
+const EXTS: &[&str] = &[".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".apng", ".gif", ".webp", ".bmp", ".dib", ".ico", ".avif", ".heic", ".heif", ".tif", ".tiff", ".svg", ".svgz", ".jxl", ".dng", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2", ".jp2", ".jxr", ".wdp", ".dds", ".icns", ".tga", ".qoi", ".ppm", ".pgm", ".pbm", ".pnm", ".hdr", ".psd", ".cur"];
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// Returns true when the process was an install/uninstall run and should exit.

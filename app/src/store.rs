@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
-pub const EXTS: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "ico", "avif", "heic", "heif", "tif", "tiff", "jxl", "dng", "cr2", "nef", "arw"];
+pub const EXTS: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "ico", "avif", "heic", "heif", "tif", "tiff", "jxl", "dng", "cr2", "nef", "arw", "svg", "svgz", "raf", "orf", "rw2", "pef", "srw", "jp2", "jxr", "wdp", "dds", "icns", "tga", "icb", "vda", "vst", "qoi", "pbm", "pgm", "ppm", "pnm", "pam", "hdr", "psd", "cur"];
 
 pub fn is_image(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).map(|e| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e))).unwrap_or(false)
@@ -109,6 +109,8 @@ pub struct Photo {
     pub key: String, // lower-cased path: the lookup key everywhere
     pub shot: bool,
     pub anim: bool,
+    pub w: u32, // pixel size (upright); 0 = not read yet, 1 = unknown
+    pub h: u32,
 }
 
 impl Photo {
@@ -121,7 +123,7 @@ impl Photo {
             p.contains("\\screenshots\\") || p.contains("\\screenshot\\")
         };
         let anim = n.ends_with(".gif");
-        Photo { dt: local_dt(mtime), path, name, mtime, size, ar, fav: false, key, shot, anim }
+        Photo { dt: local_dt(mtime), path, name, mtime, size, ar, fav: false, key, shot, anim, w: 0, h: 0 }
     }
     pub fn is_shot(&self) -> bool {
         self.shot
@@ -162,6 +164,11 @@ pub struct Settings {
     pub idle_trim: bool,
     pub text_scale: u8,
     pub last_version: String,
+    pub layout: String, // "grid" | "list" | "folders"
+    pub collapsed: Vec<String>, // sidebar sections the user folded away
+    pub sort: String,   // list view: "date" | "name" | "size" | "dims" | "folder"
+    pub sort_desc: bool,
+    pub toolbar: String, // toolbar layout, see toolbar.rs (empty = default)
 }
 
 pub fn data_dir() -> PathBuf {
@@ -193,7 +200,7 @@ pub fn pictures_dir() -> String {
 
 impl Settings {
     pub fn load() -> Settings {
-        let mut s = Settings { folders: vec![], favs: vec![], hidden: vec![], rot: vec![], albums: vec![], theme: "system".into(), variant: 0, accent: 0, zoom: 220.0, mode: "all".into(), win: WinPos::default(), sidebar: true, onboarded: false, slide_secs: 3, filmstrip: true, confirm_recycle: false, hw_accel: true, idle_trim: true, text_scale: 1, last_version: String::new() };
+        let mut s = Settings { folders: vec![], favs: vec![], hidden: vec![], rot: vec![], albums: vec![], theme: "system".into(), variant: 0, accent: 0, zoom: 220.0, mode: "all".into(), win: WinPos::default(), sidebar: true, onboarded: false, slide_secs: 3, filmstrip: true, confirm_recycle: false, hw_accel: true, idle_trim: true, text_scale: 1, last_version: String::new(), layout: "grid".into(), collapsed: vec![], sort: "date".into(), sort_desc: true, toolbar: String::new() };
         let own = data_dir().join("settings.json");
         let appdata = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
         let mut src = None;
@@ -209,6 +216,7 @@ impl Settings {
             s.folders = j.get("folders").map(|a| a.strings()).unwrap_or_default();
             s.favs = j.get("favs").map(|a| a.strings()).unwrap_or_default();
             s.hidden = j.get("hidden").map(|a| a.strings()).unwrap_or_default();
+            s.collapsed = j.get("collapsed").map(|a| a.strings()).unwrap_or_default();
             if let Some(r) = j.get("rot") {
                 s.rot = r.obj().iter().filter_map(|(k, v)| v.num().map(|n| (k.clone(), n as i32))).collect();
             }
@@ -261,6 +269,22 @@ impl Settings {
                 if let Some(v) = j.get("lastVersion").and_then(J::str) {
                     s.last_version = v.to_string();
                 }
+                if let Some(v) = j.get("layout").and_then(J::str) {
+                    if v == "list" || v == "grid" || v == "folders" {
+                        s.layout = v.to_string();
+                    }
+                }
+                if let Some(v) = j.get("sort").and_then(J::str) {
+                    if matches!(v, "date" | "name" | "size" | "dims" | "folder") {
+                        s.sort = v.to_string();
+                    }
+                }
+                if let Some(v) = j.get("toolbar").and_then(J::str) {
+                    s.toolbar = v.to_string();
+                }
+                if let Some(b) = j.get("sortDesc").and_then(J::bool) {
+                    s.sort_desc = b;
+                }
                 if let Some(w) = j.get("win") {
                     let g = |k: &str| w.get(k).and_then(J::num);
                     if let (Some(x), Some(y), Some(ww), Some(hh)) = (g("x"), g("y"), g("width"), g("height")) {
@@ -284,6 +308,8 @@ impl Settings {
         json::str_arr(&self.favs, &mut o);
         o.push_str(",\"hidden\":");
         json::str_arr(&self.hidden, &mut o);
+        o.push_str(",\"collapsed\":");
+        json::str_arr(&self.collapsed, &mut o);
         o.push_str(",\"rot\":{");
         for (i, (k, v)) in self.rot.iter().enumerate() {
             if i > 0 {
@@ -309,6 +335,13 @@ impl Settings {
         o.push_str(&format!(",\"sidebar\":{},\"onboarded\":{}", self.sidebar, self.onboarded));
         o.push_str(&format!(",\"slideSecs\":{},\"filmstrip\":{},\"confirmRecycle\":{},\"hwAccel\":{},\"idleTrim\":{},\"textScale\":{},\"lastVersion\":", self.slide_secs, self.filmstrip, self.confirm_recycle, self.hw_accel, self.idle_trim, self.text_scale));
         json::esc(&self.last_version, &mut o);
+        o.push_str(",\"layout\":");
+        json::esc(&self.layout, &mut o);
+        o.push_str(",\"sort\":");
+        json::esc(&self.sort, &mut o);
+        o.push_str(&format!(",\"sortDesc\":{}", self.sort_desc));
+        o.push_str(",\"toolbar\":");
+        json::esc(&self.toolbar, &mut o);
         if self.win.valid {
             o.push_str(&format!(",\"win\":{{\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"maximized\":{}}}", self.win.x, self.win.y, self.win.w, self.win.h, self.win.max));
         }
@@ -343,6 +376,55 @@ pub struct Found {
     pub size: u64,
 }
 
+fn skip_dir(n: &str) -> bool {
+    const SKIP: [&str; 16] = ["$recycle.bin", "system volume information", "windows", "program files", "program files (x86)", "programdata", "appdata", "$windows.~bt", "$windows.~ws", "$winreagent", "recovery", "msocache", "node_modules", "windowsapps", "perflogs", "intel"];
+    let l = n.to_ascii_lowercase();
+    SKIP.contains(&l.as_str())
+}
+
+/// The PC's drives for the sidebar: (root like "D:\\", label, free bytes, total bytes, removable).
+pub fn drives() -> Vec<(String, String, u64, u64, bool)> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    let mut v = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        let hr = HSTRING::from(root.as_str());
+        let t = unsafe { GetDriveTypeW(&hr) };
+        // 2 removable, 3 fixed, 4 network; skip CD-ROM (5), RAM disk and unknown
+        if !(t == 2 || t == 3 || t == 4) {
+            continue;
+        }
+        // a subst drive (W: -> D:\Something) shows the same files twice; skip it
+        {
+            use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+            let mut tgt = [0u16; 512];
+            let dev = HSTRING::from(&root[..2]);
+            let n = unsafe { QueryDosDeviceW(&dev, Some(&mut tgt)) } as usize;
+            if n > 0 && String::from_utf16_lossy(&tgt[..n.min(4)]) == "\\??\\" {
+                continue;
+            }
+        }
+        let (mut free, mut total) = (0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(&hr, None, Some(&mut total), Some(&mut free)) }.is_err() {
+            continue; // empty card reader etc.
+        }
+        if t == 3 && total < 2_000_000_000 {
+            continue; // recovery / system-reserved partitions that happen to have a letter
+        }
+        let mut name = [0u16; 64];
+        let _ = unsafe { GetVolumeInformationW(&hr, Some(&mut name), None, None, None, None) };
+        let label = String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]);
+        let label = if label.is_empty() { if t == 2 { "USB Drive".to_string() } else { "Local Disk".to_string() } } else { label };
+        v.push((root, label, free, total, t == 2));
+    }
+    v
+}
+
 pub fn scan_dir(dir: &Path, recursive: bool, depth: u32, out: &mut Vec<Found>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -353,7 +435,17 @@ pub fn scan_dir(dir: &Path, recursive: bool, depth: u32, out: &mut Vec<Found>) {
         }
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
-            if recursive && depth < 6 && !n.eq_ignore_ascii_case("$RECYCLE.BIN") {
+            // whole drives can be added, so skip system, program and app-data trees (they are full of UI images)
+            // junctions and symlinks loop back on themselves (Rust reports both as symlinks); OneDrive folders
+            // are reparse points too but must be scanned, so the plain reparse attribute is not enough
+            if recursive && depth < 10 && !ft.is_symlink() && !skip_dir(&n) {
+                if let Ok(md) = e.metadata() {
+                    use std::os::windows::fs::MetadataExt;
+                    // hidden and system folders
+                    if md.file_attributes() & (0x2 | 0x4) != 0 {
+                        continue;
+                    }
+                }
                 scan_dir(&e.path(), true, depth + 1, out);
             }
         } else if ft.is_file() {
@@ -362,6 +454,10 @@ pub fn scan_dir(dir: &Path, recursive: bool, depth: u32, out: &mut Vec<Found>) {
                 continue;
             }
             if let Ok(md) = e.metadata() {
+                let vector = p.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("svg") || x.eq_ignore_ascii_case("svgz") || x.eq_ignore_ascii_case("icns") || x.eq_ignore_ascii_case("cur"));
+                if md.len() < if vector { 100 } else { 2048 } {
+                    continue; // icons and UI bits, not photos
+                }
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
                 out.push(Found { path: p.to_string_lossy().into_owned(), mtime, size: md.len() });
             }
@@ -374,7 +470,10 @@ fn index_file() -> PathBuf {
     cache_dir().join("index.tsv")
 }
 
-pub fn load_index(folders: &[String]) -> Vec<(String, i64, u64, f32)> {
+/// One index entry: path, mtime, size, aspect, width, height.
+pub type IndexItem = (String, i64, u64, f32, u32, u32);
+
+pub fn load_index(folders: &[String]) -> Vec<IndexItem> {
     let Ok(t) = std::fs::read_to_string(index_file()) else { return vec![] };
     let fl: Vec<String> = folders.iter().map(|f| f.to_lowercase()).collect();
     let mut seen = HashSet::new();
@@ -386,16 +485,29 @@ pub fn load_index(folders: &[String]) -> Vec<(String, i64, u64, f32)> {
         if !fl.iter().any(|f| pl.starts_with(f.as_str())) || !seen.insert(pl) {
             continue;
         }
-        v.push((p.to_string(), m.parse().unwrap_or(0), s.parse().unwrap_or(0), a.parse().unwrap_or(0.0)));
+        // third column is "aspect" (old files) or "aspect|width|height"
+        let mut f = a.split('|');
+        let ar = f.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        let w = f.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let h = f.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.push((p.to_string(), m.parse().unwrap_or(0), s.parse().unwrap_or(0), ar, w, h));
     }
     v
 }
 
-pub fn save_index(items: Vec<(String, i64, u64, f32)>) {
+pub fn photo_from(it: IndexItem) -> Photo {
+    let (p, m, s, a, w, h) = it;
+    let mut x = Photo::new(p, m, s, a);
+    x.w = w;
+    x.h = h;
+    x
+}
+
+pub fn save_index(items: Vec<IndexItem>) {
     std::thread::spawn(move || {
-        let mut o = String::with_capacity(items.len() * 96);
-        for (p, m, s, a) in &items {
-            o.push_str(&format!("{}\t{}\t{:.4}\t{}\n", m, s, a, p));
+        let mut o = String::with_capacity(items.len() * 100);
+        for (p, m, s, a, w, h) in &items {
+            o.push_str(&format!("{}\t{}\t{:.4}|{}|{}\t{}\n", m, s, a, w, h, p));
         }
         let d = cache_dir();
         let _ = std::fs::create_dir_all(&d);

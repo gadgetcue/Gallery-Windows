@@ -509,7 +509,7 @@ fn save(path: &str, st: &Ed) -> Option<String> {
         w = cw;
         h = ch;
     }
-    let png = lower(path).ends_with(".png");
+    let png = { let l = lower(path); l.ends_with(".png") || l.ends_with(".svg") || l.ends_with(".svgz") };
     let p = std::path::Path::new(path);
     let dir = p.parent()?;
     let stem = p.file_stem()?.to_string_lossy().into_owned();

@@ -1,4 +1,4 @@
-// Application state, data operations and input handling. Drawing lives in paint.rs.
+﻿// Application state, data operations and input handling. Drawing lives in paint.rs.
 use crate::gfx::{Bmp, Gfx, C, R};
 use crate::store::{self, Dt, Photo, Settings};
 use crate::thumbs::{self, Done};
@@ -18,6 +18,7 @@ pub const TIMER_SLIDE: usize = 2;
 pub const TIMER_SAVE: usize = 3;
 pub const TIMER_TRIM: usize = 4;
 pub const TIMER_PERF: usize = 5;
+pub const TIMER_TIP: usize = 6;
 
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -177,22 +178,40 @@ pub enum Hit {
     About(&'static str),
     Tour(&'static str),
     Set(&'static str),
+    Drive(String),
+    Sort(&'static str),
+    Layout(&'static str),
+    SideSb,
+    Dir(String),
+    SideSec(&'static str),
+    TbItem(&'static str),
 }
 
 pub enum Row {
     Tiles { y: f32, h: f32, items: Vec<(usize, f32, f32)> },
     Header { y: f32, h: f32, text: String, sub: String },
     Cards { y: f32, h: f32, year: bool, cards: Vec<Card> },
+    Line { y: f32, h: f32, i: usize },
+    Dirs { y: f32, h: f32, items: Vec<(DirTile, f32, f32)> },
+}
+
+/// A sub-folder tile in the Folders layout.
+#[derive(Clone)]
+pub struct DirTile {
+    pub path: String, // original case, ends with '\'
+    pub name: String,
+    pub count: usize,
+    pub cover: usize,
 }
 impl Row {
     pub fn y(&self) -> f32 {
         match self {
-            Row::Tiles { y, .. } | Row::Header { y, .. } | Row::Cards { y, .. } => *y,
+            Row::Tiles { y, .. } | Row::Header { y, .. } | Row::Cards { y, .. } | Row::Line { y, .. } | Row::Dirs { y, .. } => *y,
         }
     }
     pub fn h(&self) -> f32 {
         match self {
-            Row::Tiles { h, .. } | Row::Header { h, .. } | Row::Cards { h, .. } => *h,
+            Row::Tiles { h, .. } | Row::Header { h, .. } | Row::Cards { h, .. } | Row::Line { h, .. } | Row::Dirs { h, .. } => *h,
         }
     }
 }
@@ -264,11 +283,15 @@ pub enum Act {
     FolderReveal,
     FolderRemove,
     AlbumDelete,
+    AlbumRename,
+    AlbumRemove,
     AddFolder,
     Edit,
     RotL,
     RotR,
     SetWallpaper,
+    EditToolbar,
+    ResetToolbar,
 }
 
 pub struct MenuItem {
@@ -284,6 +307,16 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub targets: Vec<String>, // paths
     pub arg: String,          // folder / album name
+}
+
+#[derive(Clone, PartialEq)]
+pub struct NavState {
+    pub view: String,
+    pub mode: String,
+    pub layout: String,
+    pub drill_y: Option<i32>,
+    pub drill_m: Option<i32>,
+    pub browse_dir: Option<String>,
 }
 
 pub struct Prompt {
@@ -372,7 +405,26 @@ pub struct App {
     pub set_sc: crate::mscroll::MScroll,
     pub whatsnew: bool,
     pub wn_sc: crate::mscroll::MScroll,
+    pub side_sc: crate::mscroll::MScroll,
+    pub drives: std::sync::Arc<std::sync::Mutex<Vec<Drive>>>,
+    /// Folders layout: the folder being browsed (original case, ends with '\'); None = the view's own root
+    pub browse_dir: Option<String>,
+    pub dups: crate::dups::Shared,
+    /// duplicate groups as photo indexes, rebuilt with the list
+    pub dup_idx: Vec<Vec<usize>>,
+    /// Clean Up preview: photos marked for removal (None = not previewing)
+    pub cleanup: Option<HashSet<usize>>,
+    pub cleanup_prot: HashSet<usize>,
+    pub clean_run: crate::dups::CleanShared,
+    pub nav_back: Vec<NavState>,
+    pub nav_fwd: Vec<NavState>,
+    pub tb: crate::toolbar::State,
 }
+
+/// (root like "D:\\", label, free bytes, total bytes, removable)
+pub type Drive = (String, String, u64, u64, bool);
+pub const LIST_HDR: f32 = 34.0;
+pub const LIST_ROW: f32 = 44.0;
 
 pub fn lower(s: &str) -> String {
     s.to_lowercase()
@@ -380,6 +432,7 @@ pub fn lower(s: &str) -> String {
 
 impl App {
     pub fn new(hwnd: HWND, g: Gfx, s: Settings, t0: Instant) -> App {
+        let settings_toolbar = s.toolbar.clone();
         let mut a = App {
             hwnd,
             g,
@@ -460,6 +513,17 @@ impl App {
             set_sc: Default::default(),
             whatsnew: false,
             wn_sc: Default::default(),
+            side_sc: Default::default(),
+            drives: Default::default(),
+            browse_dir: None,
+            dups: Default::default(),
+            dup_idx: vec![],
+            cleanup: None,
+            cleanup_prot: HashSet::new(),
+            clean_run: Default::default(),
+            nav_back: vec![],
+            nav_fwd: vec![],
+            tb: crate::toolbar::State::new(&settings_toolbar),
         };
         a.apply_theme();
         a
@@ -508,7 +572,7 @@ impl App {
     // ---------- library ----------
     pub fn load_index(&mut self) {
         let items = store::load_index(&self.s.folders);
-        self.photos = items.into_iter().map(|(p, m, s, a)| Photo::new(p, m, s, a)).collect();
+        self.photos = items.into_iter().map(store::photo_from).collect();
         self.reindex();
     }
 
@@ -543,7 +607,9 @@ impl App {
         std::thread::spawn(move || {
             let mut out = Vec::new();
             for f in &folders {
+                crate::perf::mark(&format!("scan {}", f));
                 store::scan_dir(std::path::Path::new(f), true, 0, &mut out);
+                crate::perf::mark(&format!("scan {} done, {} files so far", f, out.len()));
             }
             let b = Box::into_raw(Box::new(out));
             unsafe {
@@ -623,7 +689,7 @@ impl App {
     }
 
     pub fn start_probe(&mut self) {
-        let need: Vec<String> = self.photos.iter().filter(|p| p.ar <= 0.0).map(|p| p.path.clone()).collect();
+        let need: Vec<String> = self.photos.iter().filter(|p| p.ar <= 0.0 || p.w == 0).map(|p| p.path.clone()).collect();
         crate::perf::mark(&format!("probe needed for {} photos", need.len()));
         self.probing = !need.is_empty();
         if self.probing {
@@ -632,11 +698,17 @@ impl App {
     }
 
     pub fn save_index(&self) {
-        store::save_index(self.photos.iter().map(|p| (p.path.clone(), p.mtime, p.size, p.ar)).collect());
+        store::save_index(self.photos.iter().map(|p| (p.path.clone(), p.mtime, p.size, p.ar, p.w, p.h)).collect());
     }
 
     pub fn eff_mode(&self) -> &str {
-        if self.view == "recent" {
+        if self.view == "dups" {
+            "dups"
+        } else if self.s.layout == "list" {
+            "list"
+        } else if self.s.layout == "folders" {
+            "folders"
+        } else if self.view == "recent" {
             "all"
         } else {
             &self.mode
@@ -700,8 +772,42 @@ impl App {
         if v == "recent" {
             l.truncate(100);
         }
+        if self.s.layout == "list" && !(self.s.sort == "date" && self.s.sort_desc) {
+            let ph = &self.photos;
+            let dir = |k: &str| k.rsplit_once('\\').map(|t| t.0.to_string()).unwrap_or_default();
+            match self.s.sort.as_str() {
+                "name" => l.sort_by_cached_key(|&a| lower(&ph[a].name)),
+                "size" => l.sort_by_key(|&a| ph[a].size),
+                "dims" => l.sort_by_key(|&a| ph[a].w as u64 * ph[a].h as u64),
+                "folder" => l.sort_by_cached_key(|&a| dir(&ph[a].key)),
+                _ => l.sort_by_key(|&a| ph[a].mtime),
+            }
+            if self.s.sort_desc {
+                l.reverse();
+            }
+        }
         if let Some(y) = self.drill_y {
             l.retain(|&i| self.photos[i].dt.y as i32 == y && self.drill_m.map(|m| self.photos[i].dt.m as i32 == m).unwrap_or(true));
+        }
+        if v == "dups" {
+            let groups = self.dups.lock().ok().and_then(|g| g.groups.clone()).unwrap_or_default();
+            self.dup_idx = groups
+                .iter()
+                .map(|g| g.iter().filter_map(|p| self.by.get(&lower(p)).copied()).filter(|i| !self.hidden.contains(&self.photos[*i].key)).collect::<Vec<usize>>())
+                .filter(|g| g.len() > 1)
+                .collect();
+            l = self.dup_idx.iter().flatten().copied().collect();
+        }
+        if self.s.layout == "folders" && v != "dups" {
+            // only the folder being browsed; its own photos first, so the viewer steps through them before sub-folders
+            if let Some(c) = self.browse_cur() {
+                let lc = lower(&c);
+                let ph = &self.photos;
+                l.retain(|&i| ph[i].key.starts_with(&lc));
+                let (mut own, deeper): (Vec<usize>, Vec<usize>) = l.iter().partition(|&&i| !ph[i].key[lc.len()..].contains('\\'));
+                own.extend(deeper);
+                l = own;
+            }
         }
         self.list = l;
         self.list_dirty = false;
@@ -711,6 +817,9 @@ impl App {
     pub fn title(&self) -> String {
         if self.sel.len() > 1 {
             return format!("{} Selected", self.sel.len());
+        }
+        if let Some(d) = &self.browse_dir {
+            return folder_name(d);
         }
         if let Some(y) = self.drill_y {
             return match self.drill_m {
@@ -725,9 +834,10 @@ impl App {
             "shots" => "Screenshots".into(),
             "anim" => "Animated".into(),
             "hidden" => "Hidden".into(),
+            "dups" => "Duplicates".into(),
             v => {
                 if let Some(f) = v.strip_prefix("f:") {
-                    folder_name(f)
+                    self.drive_label(f).unwrap_or_else(|| folder_name(f))
                 } else if let Some(a) = v.strip_prefix("a:") {
                     a.to_string()
                 } else {
@@ -755,6 +865,64 @@ impl App {
         let mode = self.eff_mode().to_string();
         let pad = 16.0;
         match mode.as_str() {
+            "dups" => {
+                let avail = cr.w - pad * 2.0;
+                let ts = (zoom * 0.8).round();
+                let cols = ((avail / ts).round() as usize).max(1);
+                let gap = 4.0;
+                let size = ((avail - (cols as f32 - 1.0) * gap) / cols as f32).floor();
+                y = if self.dup_idx.is_empty() { 0.0 } else { 52.0 }; // room for the summary bar
+                for g in &self.dup_idx {
+                    let sz = self.photos[g[0]].size;
+                    rows.push(Row::Header { y, h: 44.0, text: format!("{} copies", g.len()), sub: format!("{} each", crate::paint::human_size(sz)) });
+                    y += 44.0;
+                    for ch in g.chunks(cols) {
+                        let items = ch.iter().enumerate().map(|(k, &i)| (i, pad + k as f32 * (size + gap), size)).collect();
+                        rows.push(Row::Tiles { y, h: size, items });
+                        y += size + gap;
+                    }
+                    y += 8.0;
+                }
+            }
+            "folders" => {
+                let (tiles, own) = self.dir_contents();
+                let avail = cr.w - pad * 2.0;
+                let gap = 12.0;
+                let cols = (((avail + gap) / (zoom + gap)).round() as usize).max(1);
+                let size = ((avail - (cols as f32 - 1.0) * gap) / cols as f32).floor();
+                let th = (size * 0.72).round() + 46.0;
+                y = 4.0;
+                if !tiles.is_empty() {
+                    rows.push(Row::Header { y, h: 44.0, text: "Folders".into(), sub: tiles.len().to_string() });
+                    y += 44.0;
+                    for ch in tiles.chunks(cols) {
+                        let items = ch.iter().enumerate().map(|(k, t)| (t.clone(), pad + k as f32 * (size + gap), size)).collect();
+                        rows.push(Row::Dirs { y, h: th, items });
+                        y += th + gap;
+                    }
+                }
+                if !own.is_empty() {
+                    if !tiles.is_empty() {
+                        rows.push(Row::Header { y, h: 44.0, text: "Photos".into(), sub: own.len().to_string() });
+                        y += 44.0;
+                    }
+                    let cols = ((avail / zoom).round() as usize).max(1);
+                    let gap = 4.0;
+                    let size = ((avail - (cols as f32 - 1.0) * gap) / cols as f32).floor();
+                    for ch in own.chunks(cols) {
+                        let items = ch.iter().enumerate().map(|(k, &i)| (i, pad + k as f32 * (size + gap), size)).collect();
+                        rows.push(Row::Tiles { y, h: size, items });
+                        y += size + gap;
+                    }
+                }
+            }
+            "list" => {
+                y = LIST_HDR;
+                for &i in &self.list {
+                    rows.push(Row::Line { y, h: LIST_ROW, i });
+                    y += LIST_ROW;
+                }
+            }
             "all" => {
                 let avail = cr.w - pad * 2.0;
                 let cols = ((avail / zoom).round() as usize).max(1);
@@ -888,7 +1056,13 @@ impl App {
     }
 
     pub fn set_view(&mut self, v: &str) {
+        self.nav_mark();
         self.view = v.to_string();
+        self.browse_dir = None;
+        self.cancel_cleanup();
+        if v == "dups" {
+            self.start_dups();
+        }
         self.drill_y = None;
         self.drill_m = None;
         self.clear_sel();
@@ -897,7 +1071,185 @@ impl App {
         self.scroll_to = 0.0;
         self.inval();
     }
+    pub fn set_layout(&mut self, l: &str) {
+        if self.s.layout != l {
+            self.nav_mark();
+        }
+        if self.s.layout == l {
+            return;
+        }
+        self.s.layout = l.to_string();
+        self.browse_dir = None;
+        self.s.save();
+        self.list_dirty = true;
+        self.scroll = 0.0;
+        self.scroll_to = 0.0;
+        self.kick();
+    }
+    /// The folder the Folders layout shows: the browsed one, else the open folder or drive; None at the
+    /// Library level, where the top level is the library's own folders.
+    pub fn browse_cur(&self) -> Option<String> {
+        self.browse_dir.clone().or_else(|| self.view.strip_prefix("f:").map(|f| if f.ends_with('\\') { f.to_string() } else { format!("{}\\", f) }))
+    }
+    /// True when Back would step up a folder.
+    pub fn can_go_up(&self) -> bool {
+        self.s.layout == "folders" && self.browse_dir.is_some()
+    }
+    pub fn enter_dir(&mut self, p: &str) {
+        self.nav_mark();
+        self.browse_dir = Some(p.to_string());
+        self.clear_sel();
+        self.list_dirty = true;
+        self.scroll = 0.0;
+        self.scroll_to = 0.0;
+        self.kick();
+    }
+    pub fn up_dir(&mut self) {
+        self.nav_mark();
+        let Some(c) = self.browse_dir.clone() else { return };
+        let t = c.trim_end_matches('\\');
+        let parent = t.rfind('\\').map(|k| t[..=k].to_string());
+        // stop at the view's root (the open folder or drive), or at a library folder on the Library level
+        let root = self.view.strip_prefix("f:").map(|f| lower(f.trim_end_matches('\\')) + "\\");
+        let at_top = match (&root, &parent) {
+            (Some(r), Some(p)) => lower(p).len() <= r.len() || !lower(p).starts_with(r.as_str()),
+            (None, Some(p)) => !self.s.folders.iter().any(|f| { let fl = lower(f.trim_end_matches('\\')) + "\\"; lower(p).starts_with(&fl) }),
+            _ => true,
+        };
+        self.browse_dir = if at_top { None } else { parent };
+        self.clear_sel();
+        self.list_dirty = true;
+        self.scroll = 0.0;
+        self.scroll_to = 0.0;
+        self.kick();
+    }
+    /// Sub-folders (with photo counts and the newest photo as cover) and the photos directly inside.
+    pub fn dir_contents(&self) -> (Vec<DirTile>, Vec<usize>) {
+        let mut tiles: Vec<DirTile> = Vec::new();
+        let mut own = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        match self.browse_cur() {
+            None => {
+                for f in &self.s.folders {
+                    let fp = if f.ends_with('\\') { f.clone() } else { format!("{}\\", f) };
+                    let fl = lower(&fp);
+                    let mut t = DirTile { path: fp.clone(), name: self.drive_label(f).unwrap_or_else(|| folder_name(f)), count: 0, cover: usize::MAX };
+                    for &i in &self.list {
+                        if self.photos[i].key.starts_with(&fl) {
+                            if t.count == 0 {
+                                t.cover = i;
+                            }
+                            t.count += 1;
+                        }
+                    }
+                    if t.count > 0 {
+                        tiles.push(t);
+                    }
+                }
+            }
+            Some(c) => {
+                let lc = lower(&c);
+                let depth = c.matches('\\').count();
+                for &i in &self.list {
+                    let p = &self.photos[i];
+                    let Some(rest) = p.key.get(lc.len()..) else { continue };
+                    match rest.find('\\') {
+                        None => own.push(i),
+                        Some(k) => {
+                            let sub = &rest[..k];
+                            if let Some(&n) = at.get(sub) {
+                                tiles[n].count += 1;
+                            } else {
+                                let name = p.path.split('\\').nth(depth).unwrap_or(sub).to_string();
+                                at.insert(sub.to_string(), tiles.len());
+                                tiles.push(DirTile { path: format!("{}{}\\", c, name), name, count: 1, cover: i });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tiles.sort_by_cached_key(|t| lower(&t.name));
+        (tiles, own)
+    }
+    /// Look for duplicates in the background (only when the Duplicates view is open, and again only
+    /// after the library changed).
+    pub fn start_dups(&mut self) {
+        {
+            let g = self.dups.lock().unwrap();
+            if g.running || (g.groups.is_some() && g.seen == self.photos.len()) {
+                return;
+            }
+        }
+        let files: Vec<(String, u64, i64)> = self.photos.iter().filter(|p| !self.hidden.contains(&p.key)).map(|p| (p.path.clone(), p.size, p.mtime)).collect();
+        crate::perf::mark(&format!("dups: start over {} files", files.len()));
+        let hwnd = self.hwnd.0 as isize;
+        crate::dups::start(&self.dups, files, self.photos.len(), move || {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+            }
+        });
+        self.inval();
+    }
+    pub fn dups_running(&self) -> bool {
+        self.dups.lock().map(|g| g.running).unwrap_or(false)
+    }
+    /// Select every copy except the first of each group, ready for Delete (which always confirms).
+    pub fn select_dup_extras(&mut self) {
+        self.sel.clear();
+        for g in &self.dup_idx {
+            for &i in g.iter().skip(1) {
+                self.sel.insert(i);
+            }
+        }
+        self.anchor = self.sel.iter().next().copied();
+        let n = self.sel.len();
+        self.toast(&format!("{} extra cop{} selected. Press Delete to move them to the Recycle Bin.", n, if n == 1 { "y" } else { "ies" }));
+        self.inval();
+    }
+    pub fn set_sort(&mut self, k: &str) {
+        if self.s.sort == k {
+            self.s.sort_desc = !self.s.sort_desc;
+        } else {
+            self.s.sort = k.to_string();
+            self.s.sort_desc = matches!(k, "date" | "size" | "dims");
+        }
+        self.s.save();
+        self.list_dirty = true;
+        self.kick();
+    }
+    /// Read the PC's drives off the UI thread (a sleeping network drive can take seconds).
+    pub fn load_drives(&self) {
+        let d = self.drives.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let v = store::drives();
+            if let Ok(mut g) = d.lock() {
+                *g = v;
+            }
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+            }
+        });
+    }
+    pub fn drive_list(&self) -> Vec<Drive> {
+        self.drives.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn drive_label(&self, f: &str) -> Option<String> {
+        self.drive_list().into_iter().find(|d| d.0.eq_ignore_ascii_case(f)).map(|d| format!("{} ({})", d.1, d.0.trim_end_matches('\\')))
+    }
+    pub fn open_drive(&mut self, root: &str) {
+        if !self.s.folders.iter().any(|x| x.eq_ignore_ascii_case(root)) {
+            self.s.folders.push(root.to_string());
+            self.s.save();
+            self.toast(&format!("Scanning {} for photos\u{2026}", root.trim_end_matches('\\')));
+            self.rescan();
+        }
+        self.set_view(&format!("f:{}", root));
+    }
     pub fn set_mode(&mut self, m: &str) {
+        self.nav_mark();
+        self.s.layout = "grid".into();
         self.mode = m.to_string();
         self.drill_y = None;
         self.drill_m = None;
@@ -909,6 +1261,11 @@ impl App {
         self.kick();
     }
     pub fn back(&mut self) {
+        self.nav_mark();
+        if self.can_go_up() {
+            self.up_dir();
+            return;
+        }
         if self.drill_m.is_some() {
             self.drill_m = None;
             self.mode = "months".into();
@@ -921,7 +1278,77 @@ impl App {
         self.scroll_to = 0.0;
         self.kick();
     }
+    // ---------- navigation history (back / forward) ----------
+    fn nav_snap(&self) -> NavState {
+        NavState { view: self.view.clone(), mode: self.mode.clone(), layout: self.s.layout.clone(), drill_y: self.drill_y, drill_m: self.drill_m, browse_dir: self.browse_dir.clone() }
+    }
+    /// Remember where we are before a change of view, folder, layout or period.
+    pub fn nav_mark(&mut self) {
+        let s = self.nav_snap();
+        if self.nav_back.last() != Some(&s) {
+            self.nav_back.push(s);
+            if self.nav_back.len() > 40 {
+                self.nav_back.remove(0);
+            }
+        }
+        self.nav_fwd.clear();
+    }
+    pub fn nav_can_back(&self) -> bool {
+        let cur = self.nav_snap();
+        self.nav_back.iter().any(|s| *s != cur) || self.drill_y.is_some() || self.can_go_up()
+    }
+    pub fn nav_can_fwd(&self) -> bool {
+        !self.nav_fwd.is_empty()
+    }
+    fn nav_restore(&mut self, s: NavState) {
+        let lay_changed = self.s.layout != s.layout;
+        self.view = s.view;
+        self.mode = s.mode;
+        self.s.layout = s.layout;
+        self.drill_y = s.drill_y;
+        self.drill_m = s.drill_m;
+        self.browse_dir = s.browse_dir;
+        self.cancel_cleanup();
+        if self.view == "dups" {
+            self.start_dups();
+        }
+        self.clear_sel();
+        self.list_dirty = true;
+        self.scroll = 0.0;
+        self.scroll_to = 0.0;
+        if lay_changed {
+            self.save_soon();
+        }
+        self.kick();
+    }
+    pub fn nav_back_step(&mut self) {
+        let cur = self.nav_snap();
+        while let Some(s) = self.nav_back.pop() {
+            if s == cur {
+                continue;
+            }
+            self.nav_fwd.push(cur);
+            self.nav_restore(s);
+            return;
+        }
+        // no history: still step up out of a drilled period or folder
+        if self.drill_y.is_some() || self.can_go_up() {
+            self.back();
+        }
+    }
+    pub fn nav_forward_step(&mut self) {
+        let cur = self.nav_snap();
+        while let Some(s) = self.nav_fwd.pop() {
+            if s == cur {
+                continue;
+            }
+            self.nav_back.push(cur);
+            self.nav_restore(s);
+            return;
+        }
+    }
     pub fn drill(&mut self, y: i32, m: i32) {
+        self.nav_mark();
         self.drill_y = Some(y);
         if m > 0 {
             self.drill_m = Some(m);
@@ -1051,11 +1478,18 @@ impl App {
                     self.probed = 0;
                     self.save_index();
                 }
-                for (p, ar) in v {
+                for (p, ar, w, h) in v {
                     if let Some(&i) = self.by.get(&lower(&p)) {
                         if self.photos[i].ar <= 0.0 {
                             self.photos[i].ar = ar;
                             any = true;
+                        }
+                        if self.photos[i].w == 0 {
+                            self.photos[i].w = w.max(1);
+                            self.photos[i].h = h.max(1);
+                            if self.s.layout == "list" {
+                                self.inval();
+                            }
                         }
                     }
                 }
@@ -1063,7 +1497,7 @@ impl App {
                     self.layout_dirty = true;
                     self.inval();
                 }
-                if !self.photos.iter().any(|p| p.ar <= 0.0) && self.probing {
+                if !self.photos.iter().any(|p| p.ar <= 0.0 || p.w == 0) && self.probing {
                     self.probing = false;
                     self.save_index();
                 }
@@ -1155,6 +1589,24 @@ impl App {
         self.toast(if hide { "Hidden" } else { "Unhidden" });
     }
 
+    pub fn rename_album(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        if self.s.albums.iter().any(|(n, _)| n == new) {
+            self.toast(&format!("There's already an album called {}", new));
+            return;
+        }
+        if let Some(a) = self.s.albums.iter_mut().find(|(n, _)| n == old) {
+            a.0 = new.to_string();
+            self.s.save();
+            if self.view == format!("a:{}", old) {
+                self.view = format!("a:{}", new);
+            }
+            self.inval();
+        }
+    }
+
     pub fn add_to_album(&mut self, name: &str, paths: &[String]) {
         let name = name.trim();
         if name.is_empty() {
@@ -1173,7 +1625,195 @@ impl App {
             }
         }
         self.s.save();
-        self.toast(&format!("Added to {}", name));
+        if paths.is_empty() {
+            // a new empty album from the sidebar: open it so it's clear where photos will go
+            self.set_view(&format!("a:{}", name));
+            self.toast(&format!("Album {} created. Right-click photos and choose Add to Album to fill it.", name));
+        } else {
+            self.toast(&format!("Added to {}", name));
+        }
+    }
+
+    /// Drop photos that were deleted from every list Gallery keeps (library, favourites, albums, hidden, index).
+    pub fn forget_deleted(&mut self, done: &[String]) {
+        let dl: HashSet<String> = done.iter().map(|p| lower(p)).collect();
+        self.s.favs.retain(|x| !dl.contains(&lower(x)));
+        self.s.hidden.retain(|x| !dl.contains(&lower(x)));
+        for k in &dl {
+            self.favs.remove(k);
+            self.hidden.remove(k);
+        }
+        for (_, l) in self.s.albums.iter_mut() {
+            l.retain(|x| !dl.contains(&lower(x)));
+        }
+        self.s.save();
+        for p in done {
+            self.thumbs.remove(p);
+        }
+        self.photos.retain(|p| !dl.contains(&p.key));
+        self.clear_sel();
+        self.reindex();
+        self.save_index();
+        if let Some(v) = self.lb.as_mut() {
+            if v.external {
+                v.items.retain(|it| !dl.contains(&lower(&it.path)));
+                if v.items.is_empty() {
+                    self.close_viewer();
+                } else {
+                    v.idx = v.idx.min(v.items.len() - 1);
+                    self.show_current();
+                }
+            } else {
+                self.rebuild_list();
+                self.viewer_resync();
+            }
+        }
+        self.list_dirty = true;
+        self.layout_dirty = true;
+    }
+
+    // ---------- duplicate clean-up (keep the best copy of each set) ----------
+
+    /// Rank the copies in each set and mark everything except the best one for removal. Favourites and album
+    /// members are never marked. Nothing is deleted here: the user previews and can override first.
+    pub fn start_cleanup(&mut self) {
+        if self.dup_idx.is_empty() {
+            return;
+        }
+        let albums: HashSet<String> = self.s.albums.iter().flat_map(|(_, l)| l.iter().map(|p| lower(p))).collect();
+        let mut remove = HashSet::new();
+        let mut prot = HashSet::new();
+        for g in &self.dup_idx {
+            let is_prot = |i: usize| {
+                let k = &self.photos[i].key;
+                self.favs.contains(k) || albums.contains(k)
+            };
+            // best = protected, then most pixels, then biggest file, then oldest, then shortest path
+            let best = *g
+                .iter()
+                .max_by(|&&a, &&b| {
+                    let (pa, pb) = (&self.photos[a], &self.photos[b]);
+                    is_prot(a)
+                        .cmp(&is_prot(b))
+                        .then((pa.w as u64 * pa.h as u64).cmp(&(pb.w as u64 * pb.h as u64)))
+                        .then(pa.size.cmp(&pb.size))
+                        .then(pb.mtime.cmp(&pa.mtime))
+                        .then(pb.path.len().cmp(&pa.path.len()))
+                        .then(pb.key.cmp(&pa.key))
+                })
+                .unwrap();
+            for &i in g {
+                if is_prot(i) {
+                    prot.insert(i);
+                } else if i != best {
+                    remove.insert(i);
+                }
+            }
+        }
+        if remove.is_empty() {
+            self.toast("Nothing to clean up: the copies in each set are favourites or in albums.");
+            return;
+        }
+        self.clear_sel();
+        self.cleanup = Some(remove);
+        self.cleanup_prot = prot;
+        self.layout_dirty = true;
+        self.inval();
+    }
+
+    pub fn cancel_cleanup(&mut self) {
+        if self.cleanup.take().is_some() {
+            self.cleanup_prot.clear();
+            self.inval();
+        }
+    }
+
+    /// Click on a copy during the preview: switch it between keep and remove (every set keeps at least one).
+    pub fn toggle_cleanup(&mut self, i: usize) {
+        if self.cleanup_prot.contains(&i) {
+            self.toast("Favourites and photos in albums are never removed.");
+            return;
+        }
+        let in_remove = self.cleanup.as_ref().map(|r| r.contains(&i)).unwrap_or(false);
+        if in_remove {
+            self.cleanup.as_mut().unwrap().remove(&i);
+        } else {
+            let keepers = self.dup_idx.iter().find(|g| g.contains(&i)).map(|g| g.iter().filter(|k| !self.cleanup.as_ref().unwrap().contains(k)).count()).unwrap_or(0);
+            if keepers <= 1 {
+                self.toast("Each set keeps at least one copy. Mark another copy to keep first.");
+                return;
+            }
+            self.cleanup.as_mut().unwrap().insert(i);
+        }
+        self.inval();
+    }
+
+    /// (copies kept, copies to remove, bytes freed)
+    pub fn cleanup_summary(&self) -> (usize, usize, u64) {
+        let Some(r) = &self.cleanup else { return (0, 0, 0) };
+        let all: usize = self.dup_idx.iter().map(|g| g.len()).sum();
+        let bytes: u64 = r.iter().map(|&i| self.photos[i].size).sum();
+        (all - r.len(), r.len(), bytes)
+    }
+
+    /// The one confirmation, then the copies go to the Recycle Bin on a worker thread.
+    pub fn go_cleanup(&mut self) {
+        let Some(r) = self.cleanup.clone() else { return };
+        if r.is_empty() || self.clean_run.lock().map(|g| g.running).unwrap_or(false) {
+            return;
+        }
+        let (keep, rem, bytes) = self.cleanup_summary();
+        let msg = format!("Keep the best copy of each set ({} photos) and move {} extra cop{} to the Recycle Bin, freeing {}?\n\nFavourites and photos in albums are never moved. You can restore anything from the Recycle Bin.", keep, rem, if rem == 1 { "y" } else { "ies" }, crate::paint::human_size(bytes));
+        if !crate::win::confirm(self.hwnd, "Clean Up Duplicates", &msg) {
+            return;
+        }
+        let mut paths: Vec<String> = r.iter().map(|&i| self.photos[i].path.clone()).collect();
+        paths.sort();
+        let hwnd = self.hwnd.0 as isize;
+        crate::dups::run_cleanup(&self.clean_run, paths, move || unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+        });
+        self.inval();
+    }
+
+    /// Called every frame: when the worker has finished, drop the moved photos and report.
+    pub fn poll_cleanup(&mut self) {
+        // the library changed while the Duplicates view is open (scan finished, files removed): look again
+        if self.view == "dups" && !self.scanning {
+            self.start_dups();
+        }
+        let fin = self.clean_run.lock().map(|g| g.finished).unwrap_or(false);
+        if !fin {
+            return;
+        }
+        let (moved, cloud, other, failed, stopped) = {
+            let mut g = self.clean_run.lock().unwrap();
+            g.finished = false;
+            (std::mem::take(&mut g.moved), g.skipped_cloud, g.skipped_other, g.failed, g.stopped)
+        };
+        self.cleanup = None;
+        self.cleanup_prot.clear();
+        self.forget_deleted(&moved);
+        let mut msg = format!("{} cop{} moved to the Recycle Bin.", moved.len(), if moved.len() == 1 { "y" } else { "ies" });
+        let skipped = cloud + other + failed;
+        if skipped > 0 {
+            msg.push_str(&format!(" {} left alone", skipped));
+            let mut why = vec![];
+            if cloud > 0 {
+                why.push(format!("{} online-only", cloud));
+            }
+            if other > 0 {
+                why.push(format!("{} on other drives, too big or missing", other));
+            }
+            if failed > 0 {
+                why.push(format!("{} the Recycle Bin couldn't take", failed));
+            }
+            msg.push_str(&format!(" ({}).", why.join(", ")));
+        }
+        if stopped {
+            msg.push_str(" Stopped because Windows asked about permanent deletion.");
+        }
+        self.toast(&msg);
     }
 
     pub fn delete_paths(&mut self, paths: Vec<String>, permanent: bool) {
@@ -1203,38 +1843,7 @@ impl App {
             self.toast("Couldn't delete. Windows blocked it (Controlled folder access may need to allow Gallery).");
             return;
         }
-        let dl: HashSet<String> = done.iter().map(|p| lower(p)).collect();
-        self.s.favs.retain(|x| !dl.contains(&lower(x)));
-        self.s.hidden.retain(|x| !dl.contains(&lower(x)));
-        for k in &dl {
-            self.favs.remove(k);
-            self.hidden.remove(k);
-        }
-        for (_, l) in self.s.albums.iter_mut() {
-            l.retain(|x| !dl.contains(&lower(x)));
-        }
-        self.s.save();
-        for p in &done {
-            self.thumbs.remove(p);
-        }
-        self.photos.retain(|p| !dl.contains(&p.key));
-        self.clear_sel();
-        self.reindex();
-        self.save_index();
-        if let Some(v) = self.lb.as_mut() {
-            if v.external {
-                v.items.retain(|it| !dl.contains(&lower(&it.path)));
-                if v.items.is_empty() {
-                    self.close_viewer();
-                } else {
-                    v.idx = v.idx.min(v.items.len() - 1);
-                    self.show_current();
-                }
-            } else {
-                self.rebuild_list();
-                self.viewer_resync();
-            }
-        }
+        self.forget_deleted(&done);
         let n = done.len();
         self.toast(&if permanent {
             if n > 1 { format!("{} photos deleted permanently", n) } else { "Deleted permanently".into() }
@@ -1260,6 +1869,7 @@ impl App {
         if self.scanning {
             return;
         }
+        self.load_drives();
         self.refresh_msg = Some(self.photos.len());
         self.toast("Refreshing\u{2026}");
         self.rescan();
@@ -1313,7 +1923,11 @@ impl App {
         if let Some(it0) = items.get_mut(0) {
             it0.hint = "Enter";
         }
-        self.menu = Some(Menu { x, y, items, targets, arg: String::new() });
+        let album = self.view.strip_prefix("a:").map(String::from).unwrap_or_default();
+        if !album.is_empty() {
+            items.insert(4, MenuItem { label: "Remove from This Album".into(), act: Some(Act::AlbumRemove), danger: false, hint: "" });
+        }
+        self.menu = Some(Menu { x, y, items, targets, arg: album });
         self.inval();
     }
 
@@ -1391,6 +2005,20 @@ impl App {
                     self.save_index();
                     self.rescan();
                 }
+            }
+            Act::AlbumRename => crate::win::open_prompt(self, "Rename Album", vec![arg.clone()]),
+            Act::EditToolbar => crate::toolbar::enter_edit(self),
+            Act::ResetToolbar => crate::toolbar::reset(self),
+            Act::AlbumRemove => {
+                let ks: HashSet<String> = targets.iter().map(|p| lower(p)).collect();
+                if let Some(a) = self.s.albums.iter_mut().find(|(n, _)| n == &arg) {
+                    a.1.retain(|x| !ks.contains(&lower(x)));
+                }
+                self.s.save();
+                self.clear_sel();
+                self.list_dirty = true;
+                let n = targets.len();
+                self.toast(&format!("Removed {} from {}", if n == 1 { "1 photo".to_string() } else { format!("{} photos", n) }, arg));
             }
             Act::AlbumDelete => {
                 if crate::win::confirm(self.hwnd, "Gallery", &format!("Delete the album \u{201C}{}\u{201D}? The photos are not deleted.", arg)) {
@@ -1630,9 +2258,10 @@ impl App {
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.mx = x;
         self.my = y;
-        if self.wn_sc.drag.is_some() || self.set_sc.drag.is_some() {
+        if self.wn_sc.drag.is_some() || self.set_sc.drag.is_some() || self.side_sc.drag.is_some() {
             self.wn_sc.drag_to(y);
             self.set_sc.drag_to(y);
+            self.side_sc.drag_to(y);
             self.inval();
             return;
         }
@@ -1653,6 +2282,10 @@ impl App {
             }
             return;
         }
+        if self.tb.drag.is_some() {
+            self.kick();
+            return;
+        }
         if let Some(v) = self.lb.as_mut() {
             if let Some((px, py, tx, ty)) = v.pan {
                 v.tx = tx + x - px;
@@ -1667,6 +2300,7 @@ impl App {
         let h = self.hit_at(x, y);
         if h != self.hover {
             self.hover = h;
+            crate::toolbar::hover_changed(self);
             self.kick();
         }
         let cr = self.content_rect();
@@ -1687,8 +2321,10 @@ impl App {
     pub fn lbutton_down(&mut self, x: f32, y: f32, dbl: bool) {
         self.mouse_move(x, y);
         let h = self.hit_at(x, y);
-        if h == Some(Hit::Set("wn-sb")) || h == Some(Hit::Set("set-sb")) {
-            if h == Some(Hit::Set("wn-sb")) {
+        if h == Some(Hit::Set("wn-sb")) || h == Some(Hit::Set("set-sb")) || h == Some(Hit::SideSb) {
+            if h == Some(Hit::SideSb) {
+                self.side_sc.start_drag(y);
+            } else if h == Some(Hit::Set("wn-sb")) {
                 self.wn_sc.start_drag(y);
             } else {
                 self.set_sc.start_drag(y);
@@ -1703,6 +2339,14 @@ impl App {
         self.press = h.clone();
         if self.editor.is_some() {
             crate::editor::mouse_down(self, x, y, h);
+            return;
+        }
+        if self.tb.edit {
+            if let Some(Hit::TbItem(id)) = h {
+                self.tb.drag = Some(id);
+                crate::win::capture(self.hwnd, true);
+            }
+            self.inval();
             return;
         }
         if self.menu.is_some() && !matches!(h, Some(Hit::Menu(_))) {
@@ -1751,7 +2395,12 @@ impl App {
                 }
             }
             Some(Hit::Tile(i)) if dbl => {
-                let _ = i;
+                if self.cleanup.is_some() {
+                    self.open_from = self.hits.iter().rev().find(|(_, h)| *h == Hit::Tile(i)).map(|(r, _)| *r);
+                    if let Some(pos) = self.list.iter().position(|&k| k == i) {
+                        self.open_viewer(pos);
+                    }
+                }
             }
             _ => {}
         }
@@ -1763,10 +2412,16 @@ impl App {
             crate::perf::mark(&format!("lbutton_up {:.0},{:.0} drag={} lb={} ed={}", x, y, self.drag_sb.is_some(), self.lb.is_some(), self.editor.is_some()));
         }
         crate::win::capture(self.hwnd, false);
+        if self.tb.drag.is_some() {
+            self.mx = x;
+            self.my = y;
+            crate::toolbar::drop_now(self);
+            return;
+        }
         if self.drag_sb.take().is_some() {
             return;
         }
-        if self.wn_sc.drag.take().is_some() | self.set_sc.drag.take().is_some() {
+        if self.wn_sc.drag.take().is_some() | self.set_sc.drag.take().is_some() | self.side_sc.drag.take().is_some() {
             self.inval();
             return;
         }
@@ -1810,7 +2465,11 @@ impl App {
                 self.s.save();
                 self.kick();
             }
-            Hit::Tb("back") => self.back(),
+            Hit::Tb("back") => self.nav_back_step(),
+            Hit::Tb("forward") => self.nav_forward_step(),
+            Hit::Tb("tbdone") => crate::toolbar::exit_edit(self),
+            Hit::Tb("tbreset") => crate::toolbar::reset(self),
+            Hit::TbItem(_) => {}
             Hit::Tb("refresh") => self.refresh(),
             Hit::Tb("zoomout") => self.set_zoom(self.s.zoom - 40.0),
             Hit::Tb("zoomin") => self.set_zoom(self.s.zoom + 40.0),
@@ -1832,6 +2491,24 @@ impl App {
             }
             Hit::Theme(t) => self.set_theme(t),
             Hit::Seg(m) => self.set_mode(m),
+            Hit::Drive(r) => self.open_drive(&r),
+            Hit::Dir(p) => self.enter_dir(&p),
+            Hit::Tb("dupsel") => self.select_dup_extras(),
+            Hit::Tb("dupclean") => self.start_cleanup(),
+            Hit::Tb("dupgo") => self.go_cleanup(),
+            Hit::Tb("dupcancel") => self.cancel_cleanup(),
+            Hit::Tb("newalbum") => crate::win::open_prompt(self, "New Album", vec![]),
+            Hit::SideSec(k) => {
+                if let Some(at) = self.s.collapsed.iter().position(|c| c == k) {
+                    self.s.collapsed.remove(at);
+                } else {
+                    self.s.collapsed.push(k.to_string());
+                }
+                self.s.save();
+                self.kick();
+            }
+            Hit::Sort(k) => self.set_sort(k),
+            Hit::Layout(l) => self.set_layout(l),
             Hit::Card(y, m) => self.drill(y, m),
             Hit::TileFav(i) => {
                 let p = self.path_of(i);
@@ -1841,6 +2518,7 @@ impl App {
                 let p = self.path_of(i);
                 self.delete_paths(vec![p], false);
             }
+            Hit::Tile(i) if self.cleanup.is_some() => self.toggle_cleanup(i),
             Hit::Tile(i) => {
                 if ctrl {
                     if !self.sel.remove(&i) {
@@ -1930,15 +2608,37 @@ impl App {
             return;
         }
         self.menu = None;
+        if self.tb.edit {
+            return;
+        }
         let h = self.hit_at(x, y);
         match h {
+            Some(Hit::Drag) | Some(Hit::Tb(_)) | Some(Hit::Layout(_)) | Some(Hit::Seg(_)) | Some(Hit::TbItem(_)) if y < TB_H && y > TITLE_H && self.lb.is_none() && !self.settings_open && !self.about && !self.whatsnew && self.tour.is_none() => {
+                let items = vec![
+                    MenuItem { label: "Customize Toolbar\u{2026}".into(), act: Some(Act::EditToolbar), danger: false, hint: "Ctrl+Shift+T" },
+                    MenuItem { label: String::new(), act: None, danger: false, hint: "" },
+                    MenuItem { label: "Reset Toolbar".into(), act: Some(Act::ResetToolbar), danger: false, hint: "" },
+                ];
+                self.menu = Some(Menu { x, y, items, targets: vec![], arg: String::new() });
+            }
             Some(Hit::Tile(i)) | Some(Hit::TileFav(i)) | Some(Hit::TileDel(i)) => self.open_menu_for(i, x, y),
+            Some(Hit::Dir(p)) => {
+                let items = vec![MenuItem { label: "Open in Explorer".into(), act: Some(Act::FolderReveal), danger: false, hint: "" }];
+                self.menu = Some(Menu { x, y, items, targets: vec![], arg: p.trim_end_matches('\\').to_string() });
+            }
+            Some(Hit::Drive(r)) => {
+                let mut items = vec![MenuItem { label: "Open in Explorer".into(), act: Some(Act::FolderReveal), danger: false, hint: "" }];
+                if self.s.folders.iter().any(|f| f.eq_ignore_ascii_case(&r)) {
+                    items.push(MenuItem { label: "Remove from Library".into(), act: Some(Act::FolderRemove), danger: true, hint: "" });
+                }
+                self.menu = Some(Menu { x, y, items, targets: vec![], arg: r });
+            }
             Some(Hit::Side(v)) => {
                 if let Some(f) = v.strip_prefix("f:") {
                     let items = vec![MenuItem { label: "Open in Explorer".into(), act: Some(Act::FolderReveal), danger: false, hint: "" }, MenuItem { label: "Remove from Library".into(), act: Some(Act::FolderRemove), danger: true, hint: "" }];
                     self.menu = Some(Menu { x, y, items, targets: vec![], arg: f.to_string() });
                 } else if let Some(a) = v.strip_prefix("a:") {
-                    let items = vec![MenuItem { label: "Delete Album".into(), act: Some(Act::AlbumDelete), danger: true, hint: "" }];
+                    let items = vec![MenuItem { label: "Rename Album\u{2026}".into(), act: Some(Act::AlbumRename), danger: false, hint: "" }, MenuItem { label: "Delete Album".into(), act: Some(Act::AlbumDelete), danger: true, hint: "" }];
                     self.menu = Some(Menu { x, y, items, targets: vec![], arg: a.to_string() });
                 }
             }
@@ -1992,6 +2692,11 @@ impl App {
             }
             return;
         }
+        if x < SIDE_W * ease_out(self.side_t) && y > TB_H {
+            self.side_sc.wheel(delta);
+            self.kick();
+            return;
+        }
         if key_down(VK_CONTROL) {
             self.set_zoom(self.s.zoom + if delta > 0.0 { 30.0 } else { -30.0 });
             return;
@@ -2029,6 +2734,12 @@ impl App {
             } else {
                 sheet_keys(&mut self.set_sc, vk);
                 self.kick();
+            }
+            return true;
+        }
+        if self.tb.edit {
+            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                crate::toolbar::exit_edit(self);
             }
             return true;
         }
@@ -2071,6 +2782,7 @@ impl App {
                         self.close_viewer();
                     }
                 }
+                _ if k == VK_BACK.0 => self.close_viewer(),
                 _ if k == VK_LEFT.0 => self.step(-1),
                 _ if k == VK_RIGHT.0 || k == VK_SPACE.0 => self.step(1),
                 _ if k == VK_HOME.0 => {
@@ -2143,7 +2855,35 @@ impl App {
                     self.sel.insert(i);
                 }
             }
-            0x46 if ctrl => crate::win::focus_edit(self),
+            0x46 if ctrl => {
+                if self.tb.has("search") {
+                    crate::win::focus_edit(self)
+                } else {
+                    self.toast("Add the Search box to the toolbar to search (right-click the toolbar)");
+                }
+            }
+            _ if vk == VK_BACK.0 && !ctrl => self.nav_back_step(),
+            0x42 if ctrl => {
+                self.s.sidebar = !self.s.sidebar;
+                self.s.save();
+            }
+            0x52 if ctrl => self.refresh(),
+            0x54 if ctrl && shift => crate::toolbar::enter_edit(self),
+            0x31 | 0x32 | 0x33 if ctrl => self.set_layout(["grid", "list", "folders"][(vk - 0x31) as usize]),
+            0x31..=0x34 | 0x61..=0x64 if !ctrl && !shift => {
+                let n = if vk >= 0x61 { vk - 0x61 } else { vk - 0x31 } as usize;
+                self.set_mode(["years", "months", "days", "all"][n]);
+            }
+            0x30 | 0x60 if ctrl => self.set_zoom(220.0),
+            0x46 if !self.sel.is_empty() => {
+                let mut v: Vec<usize> = self.sel.iter().copied().collect();
+                v.sort();
+                let paths: Vec<String> = v.into_iter().map(|i| self.path_of(i)).collect();
+                let was = paths.iter().all(|p| self.favs.contains(&lower(p)));
+                self.set_fav_many(&paths);
+                let n = paths.len();
+                self.toast(&format!("{} {}", if was { "Removed from Favorites:" } else { "Added to Favorites:" }, if n == 1 { "1 photo".to_string() } else { format!("{} photos", n) }));
+            }
             0xBC if ctrl => crate::settings::open(self),
             _ if vk == VK_DELETE.0 && !self.sel.is_empty() => {
                 let mut v: Vec<usize> = self.sel.iter().copied().collect();
@@ -2152,9 +2892,14 @@ impl App {
                 self.delete_paths(paths, shift);
             }
             _ if vk == VK_ESCAPE.0 => {
+                if self.cleanup.is_some() {
+                    self.cancel_cleanup();
+                    self.kick();
+                    return true;
+                }
                 if !self.sel.is_empty() {
                     self.clear_sel();
-                } else if self.drill_y.is_some() {
+                } else if self.drill_y.is_some() || self.can_go_up() {
                     self.back();
                 }
             }

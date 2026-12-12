@@ -46,6 +46,9 @@ pub fn click(a: &mut App, k: &str) {
             a.set_theme(t);
         }
         "years" | "months" | "days" | "all" => a.set_mode(k),
+        "lay-grid" => a.set_layout("grid"),
+        "lay-list" => a.set_layout("list"),
+        "lay-folders" => a.set_layout("folders"),
         "zoom-" => a.set_zoom(a.s.zoom - 40.0),
         "zoom+" => a.set_zoom(a.s.zoom + 40.0),
         "sidebar" => {
@@ -70,6 +73,11 @@ pub fn click(a: &mut App, k: &str) {
             a.s.idle_trim = !a.s.idle_trim;
             save(a);
         }
+        "tbedit" => {
+            close(a);
+            crate::toolbar::enter_edit(a);
+        }
+        "tbreset" => crate::toolbar::reset(a),
         "addfolder" => a.add_folder(),
         "rescan" => a.refresh(),
         "defaults" => crate::sys::open_url("ms-settings:defaultapps"),
@@ -110,6 +118,7 @@ pub fn click(a: &mut App, k: &str) {
                 a.s.idle_trim = true;
                 a.s.text_scale = 1;
                 a.mode = "all".into();
+                crate::toolbar::reset(a);
                 a.layout_dirty = true;
                 a.list_dirty = true;
                 save(a);
@@ -241,16 +250,17 @@ impl Ui<'_> {
     }
 }
 
-const RMKEYS: [&str; 12] = ["rmfolder0", "rmfolder1", "rmfolder2", "rmfolder3", "rmfolder4", "rmfolder5", "rmfolder6", "rmfolder7", "rmfolder8", "rmfolder9", "rmfolder10", "rmfolder11"];
+const RMKEYS: [&str; 32] = ["rmfolder0", "rmfolder1", "rmfolder2", "rmfolder3", "rmfolder4", "rmfolder5", "rmfolder6", "rmfolder7", "rmfolder8", "rmfolder9", "rmfolder10", "rmfolder11", "rmfolder12", "rmfolder13", "rmfolder14", "rmfolder15", "rmfolder16", "rmfolder17", "rmfolder18", "rmfolder19", "rmfolder20", "rmfolder21", "rmfolder22", "rmfolder23", "rmfolder24", "rmfolder25", "rmfolder26", "rmfolder27", "rmfolder28", "rmfolder29", "rmfolder30", "rmfolder31"];
 const VARKEYS: [&str; 12] = ["var0", "var1", "var2", "var3", "var4", "var5", "var6", "var7", "var8", "var9", "var10", "var11"];
 const ACCKEYS: [&str; 18] = ["acc0", "acc1", "acc2", "acc3", "acc4", "acc5", "acc6", "acc7", "acc8", "acc9", "acc10", "acc11", "acc12", "acc13", "acc14", "acc15", "acc16", "acc17"];
-const CATS: [(&str, &str, &str); 6] = [
+const CATS: [(&str, &str, &str); 7] = [
     ("Appearance", "circles", "cat0"),
     ("Library", "photos", "cat1"),
     ("Browsing", "sliders", "cat2"),
     ("Viewer", "play", "cat3"),
     ("Performance", "anim", "cat4"),
-    ("About", "info", "cat5"),
+    ("Shortcuts", "keys", "cat5"),
+    ("About", "info", "cat6"),
 ];
 
 pub fn paint(a: &mut App, dt: f32) {
@@ -274,7 +284,7 @@ pub fn paint(a: &mut App, dt: f32) {
     a.g.rr_line(card, 16.0, p.line, 1.0);
     a.hits.push((card, Hit::Block));
     a.g.text("Settings", R::new(rail.x + 20.0, rail.y + 18.0, 160.0, 28.0), 18.0, 700, p.text, Al::L);
-    let cur = CAT.load(Ordering::Relaxed).min(5) as usize;
+    let cur = CAT.load(Ordering::Relaxed).min(6) as usize;
     let mut cy = rail.y + 64.0;
     for (i, (name, icon, key)) in CATS.iter().enumerate() {
         let r = R::new(rail.x + 10.0, cy, rail.w - 20.0, 34.0);
@@ -370,6 +380,9 @@ pub fn paint(a: &mut App, dt: f32) {
             u.heading("Layout");
             let sb = u.a.s.sidebar;
             u.toggle("Show sidebar", "Library, media types, folders and albums", sb, "sidebar");
+            u.heading("Toolbar");
+            u.button_row("Customize toolbar", "Show, hide, reorder and group the buttons (also: right-click the toolbar)", "Customize\u{2026}", "tbedit", false);
+            u.button_row("Reset toolbar", "Back to the standard buttons", "Reset", "tbreset", false);
         }
         1 => {
             u.heading("Folders");
@@ -396,6 +409,8 @@ pub fn paint(a: &mut App, dt: f32) {
             u.heading("Browsing");
             let mode = u.a.s.mode.clone();
             u.segmented("Default view", "What opens first", &[("Years", "years"), ("Months", "months"), ("Days", "days"), ("All", "all")], &mode);
+            let lay = format!("lay-{}", u.a.s.layout);
+            u.segmented("Layout", "Photo grid, a list with details, or browse by folder", &[("Grid", "lay-grid"), ("List", "lay-list"), ("Folders", "lay-folders")], &lay);
             let r = u.row("Thumbnail size", "", 220.0);
             let p = u.a.pal;
             let z = u.a.s.zoom;
@@ -432,6 +447,42 @@ pub fn paint(a: &mut App, dt: f32) {
             u.toggle("Hardware acceleration", "Draw with the graphics card (takes effect after a restart)", hw, "hw");
             let tr = u.a.s.idle_trim;
             u.toggle("Free memory when idle", "Drops off-screen thumbnails a few seconds after you stop", tr, "trim");
+        }
+        5 => {
+            let mut last = "";
+            for (grp, desc, alts) in crate::toolbar::SHORTCUTS {
+                if *grp != last {
+                    u.heading(grp);
+                    last = grp;
+                }
+                let r = R::new(u.x, u.y, u.w, 38.0);
+                u.y += 38.0;
+                let p = u.a.pal;
+                u.a.g.text(desc, R::new(r.x, r.y, r.w - 150.0, r.h), 13.0, 400, p.text, Al::L);
+                u.a.g.fill(R::new(r.x, r.b() - 1.0, r.w, 1.0), p.line);
+                let mut rx = r.r();
+                for (ai, alt) in alts.iter().enumerate().rev() {
+                    for tok in alt.split('+').collect::<Vec<_>>().into_iter().rev() {
+                        let lbl = match tok {
+                            "Plus" => "+",
+                            "Minus" => "\u{2212}",
+                            "Left" => "\u{2190}",
+                            "Right" => "\u{2192}",
+                            t => t,
+                        };
+                        let w = (u.a.g.text_w(lbl, 11.5, 600) + 16.0).max(26.0);
+                        let cap = R::new(rx - w, r.cy() - 12.0, w, 24.0);
+                        u.a.g.rr(cap, 6.0, p.field);
+                        u.a.g.rr_line(cap, 6.0, p.line, 1.0);
+                        u.a.g.text(lbl, cap, 11.5, 600, p.sub, Al::C);
+                        rx -= w + 4.0;
+                    }
+                    if ai > 0 {
+                        u.a.g.text("or", R::new(rx - 18.0, r.cy() - 9.0, 18.0, 18.0), 11.5, 400, p.faint, Al::C);
+                        rx -= 22.0;
+                    }
+                }
+            }
         }
         _ => {
             u.heading("About");

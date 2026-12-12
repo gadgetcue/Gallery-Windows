@@ -179,6 +179,10 @@ pub fn place_edit(a: &App) {
 }
 
 pub fn show_edit(a: &App, on: bool) {
+    show_edit_raw(a, on && a.tb.has("search") && !a.tb.edit);
+}
+
+pub fn show_edit_raw(a: &App, on: bool) {
     unsafe {
         let _ = ShowWindow(a.edit, if on { SW_SHOWNA } else { SW_HIDE });
         if !on && GetFocus() == a.edit {
@@ -269,6 +273,12 @@ pub fn open_prompt(a: &mut App, title: &str, targets: Vec<String>) {
         SendMessageW(e, EM_SETMARGINS, Some(WPARAM(3)), Some(LPARAM(0)));
         let cue = crate::sys::wide("Album name");
         SendMessageW(e, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+        if title == "Rename Album" {
+            if let Some(old) = targets.first() {
+                let _ = SetWindowTextW(e, &HSTRING::from(old.as_str()));
+                SendMessageW(e, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        }
         a.prompt = Some(Prompt { title: title.to_string(), targets, edit: e });
         let _ = SetFocus(Some(e));
     }
@@ -293,8 +303,13 @@ pub fn prompt_submit(a: &mut App) {
         let _ = DestroyWindow(p.edit);
         let _ = SetFocus(Some(a.hwnd));
     }
-    if !name.trim().is_empty() {
-        a.add_to_album(name.trim(), &p.targets);
+    let name = name.trim();
+    if !name.is_empty() {
+        if p.title == "Rename Album" {
+            a.rename_album(p.targets.first().map(|s| s.as_str()).unwrap_or(""), name);
+        } else {
+            a.add_to_album(name, &p.targets);
+        }
     }
     if a.lb.is_none() && a.editor.is_none() {
         show_edit(a, true);
@@ -376,6 +391,19 @@ pub unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 a.kick();
             }
             LRESULT(0)
+        }
+        // right-click on the toolbar's empty space: Customize Toolbar menu (the title strip keeps the system menu)
+        WM_NCRBUTTONUP if wp.0 as u32 == HTCAPTION as u32 => {
+            let mut pt = POINT { x: lo(lp.0), y: hi(lp.0) };
+            let _ = ScreenToClient(h, &mut pt);
+            let s = a.g.scale;
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            if y > TITLE_H && y < TB_H && a.editor.is_none() && a.lb.is_none() {
+                a.rbutton_up(x, y);
+                LRESULT(0)
+            } else {
+                DefWindowProcW(h, msg, wp, lp)
+            }
         }
         WM_NCLBUTTONDOWN if wp.0 as u32 == HTMAXBUTTON => LRESULT(0),
         WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => {
@@ -477,6 +505,29 @@ pub unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 DefWindowProcW(h, msg, wp, lp)
             }
         }
+        // Alt+Left / Alt+Right: back and forward
+        WM_SYSKEYDOWN if (wp.0 as u16 == VK_LEFT.0 || wp.0 as u16 == VK_RIGHT.0) && a.editor.is_none() && a.lb.is_none() && a.prompt.is_none() && !a.settings_open && !a.whatsnew && !a.about && a.tour.is_none() && !a.tb.edit => {
+            if wp.0 as u16 == VK_LEFT.0 {
+                a.nav_back_step();
+            } else {
+                a.nav_forward_step();
+            }
+            LRESULT(0)
+        }
+        // mouse back / forward buttons
+        0x020C => {
+            // WM_XBUTTONUP
+            if a.editor.is_none() && a.lb.is_none() && a.prompt.is_none() && !a.settings_open && !a.whatsnew && !a.about && a.tour.is_none() && !a.tb.edit {
+                match (wp.0 >> 16) & 0xFFFF {
+                    1 => a.nav_back_step(),
+                    2 => a.nav_forward_step(),
+                    _ => {}
+                }
+            } else if (wp.0 >> 16) & 0xFFFF == 1 && a.lb.is_some() {
+                a.close_viewer();
+            }
+            LRESULT(1)
+        }
         WM_KEYUP => {
             if a.editor.is_some() {
                 crate::editor::key_up(a, wp.0 as u16);
@@ -506,6 +557,10 @@ pub unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 TIMER_PERF => crate::perf::tick(a),
+                TIMER_TIP => {
+                    let _ = KillTimer(Some(h), TIMER_TIP);
+                    a.inval();
+                }
                 _ => {}
             }
             LRESULT(0)

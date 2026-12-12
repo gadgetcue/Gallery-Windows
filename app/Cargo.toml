@@ -1,6 +1,6 @@
 [package]
 name = "gallery"
-version = "3.0.0"
+version = "3.3.1"
 edition = "2021"
 build = "build.rs"
 description = "Gallery - a fast, tiny photo gallery and viewer for Windows"
@@ -53,6 +53,11 @@ windows = { version = "0.62", features = [
   "Foundation",
   "Foundation_Collections",
 ] }
+resvg = { version = "0.50.0", default-features = false }
+usvg = { version = "0.50.0", default-features = false, features = ["svgz"] }
+image = { version = "0.25", default-features = false, features = ["tga", "pnm", "qoi", "hdr", "ico", "bmp"] }
+icns = "0.3"
+psd = "0.3.5"
 
 [profile.release]
 opt-level = 3

@@ -1,29 +1,26 @@
-// "What's New" sheet: full window height, shown once after each update (settings.last_version).
+﻿// "What's New" sheet: full window height, shown once after each update (settings.last_version).
 use crate::app::{App, Hit};
 use crate::gfx::{Al, C, R};
 
+#[allow(dead_code)]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Shown version; bump with every release so What's New appears once after the update.
+pub const BUILD: &str = "3.3.1";
 
 /// (icon, title, detail) for the current version. Update with every release.
-const NOTES: [(&str, &str, &str); 9] = [
-    ("play", "Rebuilt from scratch in Rust", "Gallery now opens in about 0.15 s and the whole app is 1 MB. The old version was 232 MB and took over a second."),
-    ("photos", "Thumbnails from Windows", "Uses the same thumbnail cache as Explorer, so even big libraries fill the screen in about a second."),
-    ("shot", "Lighter on your PC", "Less memory than before, frees what it doesn't need when idle, and uses no CPU when you're not using it."),
-    ("sidebar", "New toolbar and look", "Pill-style toolbar, smoother scrolling, rounded thumbnails, and light, dark and auto themes."),
-    ("edit", "Photo editor", "Adjust light and colour, apply filters, crop, rotate, flip and straighten. Edits are saved as a copy."),
-    ("album", "Albums, favourites and hiding", "Organise photos without moving them. Right-click for everything you can do with a photo."),
-    ("share", "Share and more", "Share with the Windows share sheet, copy the image or path, or set a photo as your desktop background."),
-    ("gear", "Settings", "A new Settings page for theme, folders, default view, slideshow speed, filmstrip and performance options."),
-    ("heart", "About and welcome tour", "Credits, follow links and a way to support the app, plus a short tour for first-time users."),
+const NOTES: [(&str, &str, &str); 3] = [
+    ("photos", "SVG files open", "SVG and SVGZ vector images now show in the grid and open in the viewer, sharp at any size. They are drawn by a tiny built-in renderer, so there is nothing to install."),
+    ("folder", "More formats", "Mac icons (.icns), Windows cursors, TGA, QOI, PNM, HDR and Photoshop (.psd) files open too, along with JPEG 2000, JPEG XR, DDS, and camera RAW from Fujifilm, Olympus, Panasonic, Pentax and Samsung (RAW needs the matching Windows codec, which Gallery uses when present)."),
+    ("gear", "Open With", "Gallery now appears in Open With for SVG, RAW and the other new types. Pick it under Default apps to make it your default."),
 ];
 
 /// Show after an update (never on a first run: the welcome tour covers that).
 pub fn check_on_start(a: &mut App) {
-    if a.s.last_version != VERSION {
+    if a.s.last_version != BUILD {
         if a.s.onboarded && a.tour.is_none() {
             open(a);
         } else {
-            a.s.last_version = VERSION.to_string();
+            a.s.last_version = BUILD.to_string();
             a.s.save();
         }
     }
@@ -40,8 +37,8 @@ pub fn open(a: &mut App) {
 
 pub fn close(a: &mut App) {
     a.whatsnew = false;
-    if a.s.last_version != VERSION {
-        a.s.last_version = VERSION.to_string();
+    if a.s.last_version != BUILD {
+        a.s.last_version = BUILD.to_string();
         a.s.save();
     }
     if a.lb.is_none() && a.editor.is_none() && !a.about && a.tour.is_none() && !a.settings_open {
@@ -82,7 +79,7 @@ pub fn paint(a: &mut App, dt: f32) {
     a.g.rr(ic, 15.0, C(1.0, 1.0, 1.0, 0.2));
     a.g.icon("photos", ic.cx(), ic.cy(), 36.0, C::hex(0xFFFFFF), 1.7, None);
     a.g.text("What\u{2019}s New", R::new(card.x, card.y + 96.0, card.w, 30.0), 24.0, 700, C::hex(0xFFFFFF), Al::C);
-    a.g.text(&format!("Gallery {}", VERSION), R::new(card.x, card.y + 128.0, card.w, 20.0), 13.0, 500, C(1.0, 1.0, 1.0, 0.85), Al::C);
+    a.g.text("Gallery 3.0 update", R::new(card.x, card.y + 128.0, card.w, 20.0), 13.0, 500, C(1.0, 1.0, 1.0, 0.85), Al::C);
     // notes
     let footer_h = 72.0;
     let body = R::new(card.x, hero.b(), card.w, card.h - hero.h - footer_h);

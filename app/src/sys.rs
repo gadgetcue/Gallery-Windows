@@ -186,3 +186,18 @@ pub fn windows_accent() -> u32 {
     }
     ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF)
 }
+
+/// Move several files to the Recycle Bin in one shell call. Returns the paths that are gone, and whether
+/// Windows aborted the batch (it asks first when a file would be deleted for good instead of recycled).
+pub fn recycle_many(paths: &[String]) -> (Vec<String>, bool) {
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.encode_utf16());
+        from.push(0);
+    }
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW { wFunc: 3, pFrom: PCWSTR(from.as_ptr()), fFlags: (0x4 | 0x10 | 0x40 | 0x4000) as u16, ..Default::default() };
+    let _ = unsafe { SHFileOperationW(&mut op) };
+    let aborted = op.fAnyOperationsAborted.as_bool();
+    (paths.iter().filter(|p| !std::path::Path::new(p).exists()).cloned().collect(), aborted)
+}

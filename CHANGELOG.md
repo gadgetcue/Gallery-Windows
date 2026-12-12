@@ -1,7 +1,26 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to Gallery for Windows. Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [3.3.1] - 2026-11-25
+
+Everything since 3.0.0 (the intermediate 3.1.x to 3.3.0 builds were never published separately, so they are combined here).
+
+### Added
+- **Drives** section in the sidebar: every drive with its free space. Click one to find all the photos on it; right-click to remove it again. System, program and app folders and tiny icons are skipped, OneDrive folders are included.
+- **Grid, List and Folders views.** List shows name, date, size, dimensions and folder, and sorts by any column (click again to flip). Folders shows a drive or folder as folder tiles; open one for its subfolders and photos. The choice and sort order are remembered (Settings, Browsing).
+- **Duplicates** (under Utilities): finds identical copies across the library and drives on a low-priority background thread, only while the view is open. **Select Extra Copies** and **Clean Up...** keep one of each set and move the rest to the **Recycle Bin only** after a confirmation that previews every Keep/Remove. Favourites and photos in albums are never removed.
+- **Back and forward** navigation pill through folders, views, layouts and periods (`Backspace`, `Alt+Left`/`Alt+Right`, mouse back/forward buttons).
+- **Customizable toolbar:** right-click the toolbar, choose *Customize Toolbar*, drag buttons to reorder, group into pills or hide them. Reset restores the default.
+- **More keyboard shortcuts:** `Ctrl+1/2/3` switch Grid/List/Folders, `1`-`4` pick Years/Months/Days/All, `Ctrl+B` toggles the sidebar, `Ctrl+R` refreshes. Settings has a Shortcuts list and buttons show their shortcut on hover.
+- **Albums** are always visible in the sidebar (`+` to create, right-click to rename or delete, remove photos from an album without deleting them). **Favourites** get a heart button in List view and a count in the sidebar.
+- **Collapsible, scrollable sidebar:** click a section title to fold it; Gallery remembers which ones are closed.
+- **SVG and SVGZ** images show in the grid and open in the viewer, drawn sharp at any size by a small built-in renderer.
+- **More file types:** Mac icons (.icns), Windows cursors, TGA, QOI, PNM, HDR and Photoshop (.psd), plus JPEG 2000, JPEG XR, DDS and camera RAW from Fujifilm, Olympus, Panasonic, Pentax and Samsung (RAW needs the matching Windows codec, which Gallery uses when present). Gallery is registered in **Open with** for the new types.
+
+### Changed
+- Binary is about 2.5 MB (3.0.0: ~1 MB) because of the SVG renderer and extra image decoders.
+- The What's New sheet lists the current update.
 ## [3.0.0] - Native Rust rewrite
 
 Gallery was rewritten from scratch in **Rust** (plain Win32 window, Direct2D and DirectWrite for drawing, WIC and the Windows thumbnail cache for images). The app is about **1 MB** instead of 140-230 MB, opens in about **0.15 s**, uses much less memory and no CPU while idle. Folders, favourites, albums, hidden photos and settings from earlier versions are imported on first run.

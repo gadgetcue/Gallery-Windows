@@ -26,7 +26,7 @@ pub struct Img {
 pub enum Done {
     Thumb { path: String, px: u32, img: Option<Img> },
     Full { token: u32, path: String, img: Option<Img>, ow: u32, oh: u32 },
-    Probe(Vec<(String, f32)>),
+    Probe(Vec<(String, f32, u32, u32)>),
 }
 
 struct Q {
@@ -126,7 +126,7 @@ fn thumb_worker() {
                 q = s.cv.wait(q).unwrap();
             }
         };
-        let mut img = shell_thumb(&path, px);
+        let mut img = if is_svg(&path) || is_extra(&path) { None } else { shell_thumb(&path, px) };
         if img.is_none() {
             if let Some(f) = &f {
                 img = decode(f, &path, px).map(|(i, _, _)| i);
@@ -182,7 +182,8 @@ fn probe_worker() {
         let Some(f) = &f else { continue };
         let mut out = Vec::with_capacity(batch.len());
         for p in batch {
-            out.push((p.clone(), probe(f, &p)));
+            let (a, w, h) = probe(f, &p);
+            out.push((p.clone(), a, w, h));
         }
         post(Done::Probe(out));
     }
@@ -345,37 +346,57 @@ fn exif_orientation(t: &[u8]) -> Option<u16> {
     None
 }
 
-fn probe(f: &IWICImagingFactory, path: &str) -> f32 {
+fn probe(f: &IWICImagingFactory, path: &str) -> (f32, u32, u32) {
     // never open online-only (OneDrive) files: that would download them. Their thumbnail gives the shape.
     use std::os::windows::fs::MetadataExt;
     if let Ok(m) = std::fs::metadata(path) {
         if m.file_attributes() & (0x0040_0000 | 0x0000_1000 | 0x0004_0000) != 0 {
-            return 1.0;
+            return (1.0, 1, 1);
         }
+    }
+    if is_extra(path) {
+        return match extra_rgba(path) {
+            Some((w, h, _)) if h > 0 => (w as f32 / h as f32, w, h),
+            _ => (1.0, 1, 1),
+        };
+    }
+    if is_svg(path) {
+        return match svg_tree(path) {
+            Some(t) => {
+                let (w, h) = (t.size().width().round().max(1.0) as u32, t.size().height().round().max(1.0) as u32);
+                (w as f32 / h as f32, w, h)
+            }
+            None => (1.0, 1, 1),
+        };
     }
     if let Some((w, h)) = header_size(path) {
         if w > 0 && h > 0 {
-            return w as f32 / h as f32;
+            return (w as f32 / h as f32, w, h);
         }
     }
     unsafe {
-        let Ok(dec) = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand) else { return 1.0 };
-        let Ok(fr) = dec.GetFrame(0) else { return 1.0 };
+        let Ok(dec) = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand) else { return (1.0, 1, 1) };
+        let Ok(fr) = dec.GetFrame(0) else { return (1.0, 1, 1) };
         let (mut w, mut h) = (0u32, 0u32);
         if fr.GetSize(&mut w, &mut h).is_err() || h == 0 {
-            return 1.0;
+            return (1.0, 1, 1);
         }
-        let mut ar = w as f32 / h as f32;
         if has_exif(path) && orientation(&fr) >= 5 {
-            ar = 1.0 / ar;
+            std::mem::swap(&mut w, &mut h);
         }
-        ar
+        (w as f32 / h as f32, w, h)
     }
 }
 
 /// Decode `path` so its longest side is at most `max`, upright, as premultiplied BGRA.
 /// Returns the image plus the original (oriented) pixel size.
 pub fn decode(f: &IWICImagingFactory, path: &str, max: u32) -> Option<(Img, u32, u32)> {
+    if is_svg(path) {
+        return decode_svg(path, max);
+    }
+    if is_extra(path) {
+        return decode_extra(path, max);
+    }
     unsafe {
         let dec = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let fr = dec.GetFrame(0).ok()?;
@@ -417,4 +438,88 @@ pub fn decode(f: &IWICImagingFactory, path: &str, max: u32) -> Option<(Img, u32,
         let (fw, fh) = if ori >= 5 { (h, w) } else { (w, h) };
         Some((Img { w: ow, h: oh, px }, fw, fh))
     }
+}
+
+// ---------- SVG (resvg without text/raster features: small and fast) ----------
+pub fn is_svg(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    l.ends_with(".svg") || l.ends_with(".svgz")
+}
+
+fn svg_tree(path: &str) -> Option<resvg::usvg::Tree> {
+    if std::fs::metadata(path).ok()?.len() > 32 << 20 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()
+}
+
+fn decode_svg(path: &str, max: u32) -> Option<(Img, u32, u32)> {
+    let tree = svg_tree(path)?;
+    let (sw, sh) = (tree.size().width(), tree.size().height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    // vector art: render at the requested size (up or down), capped so memory stays small
+    let s = max.clamp(16, 4096) as f32 / sw.max(sh);
+    let w = ((sw * s).round() as u32).clamp(1, 8192);
+    let h = ((sh * s).round() as u32).clamp(1, 8192);
+    let mut pm = resvg::tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(w as f32 / sw, h as f32 / sh), &mut pm.as_mut());
+    let mut px = pm.take();
+    for c in px.chunks_exact_mut(4) {
+        c.swap(0, 2); // premultiplied RGBA -> premultiplied BGRA
+    }
+    Some((Img { w, h, px }, sw.round().max(1.0) as u32, sh.round().max(1.0) as u32))
+}
+
+// ---------- formats WIC lacks: icns, tga, qoi, pnm, hdr, psd, cur (small pure-Rust decoders) ----------
+pub fn is_extra(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    [".icns", ".tga", ".icb", ".vda", ".vst", ".qoi", ".pbm", ".pgm", ".ppm", ".pnm", ".pam", ".hdr", ".psd", ".cur"].iter().any(|e| l.ends_with(e))
+}
+
+fn extra_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if std::fs::metadata(path).ok()?.len() > 256 << 20 {
+        return None;
+    }
+    let l = path.to_ascii_lowercase();
+    if l.ends_with(".icns") {
+        let fam = icns::IconFamily::read(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+        let best = fam.available_icons().into_iter().max_by_key(|t| t.pixel_width() * t.pixel_height() * t.pixel_density())?;
+        let im = fam.get_icon_with_type(best).ok()?;
+        return Some((im.width(), im.height(), im.data().to_vec()));
+    }
+    let data = std::fs::read(path).ok()?;
+    if l.ends_with(".psd") {
+        let p = psd::Psd::from_bytes(&data).ok()?;
+        return Some((p.width(), p.height(), p.rgba()));
+    }
+    let fmt = if l.ends_with(".cur") { image::ImageFormat::Ico } else { image::ImageFormat::from_path(path).ok()? };
+    let im = image::load_from_memory_with_format(&data, fmt).ok()?.to_rgba8();
+    Some((im.width(), im.height(), im.into_raw()))
+}
+
+fn decode_extra(path: &str, max: u32) -> Option<(Img, u32, u32)> {
+    let (w, h, rgba) = extra_rgba(path)?;
+    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let (mut ow, mut oh, mut rgba) = (w, h, rgba);
+    if w.max(h) > max.max(16) {
+        let s = max.max(16) as f32 / w.max(h) as f32;
+        let (nw, nh) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+        let src = image::RgbaImage::from_raw(w, h, rgba)?;
+        rgba = image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle).into_raw();
+        ow = nw;
+        oh = nh;
+    }
+    for c in rgba.chunks_exact_mut(4) {
+        let a = c[3] as u32;
+        let (r, g, b) = (c[0] as u32 * a / 255, c[1] as u32 * a / 255, c[2] as u32 * a / 255);
+        c[0] = b as u8;
+        c[1] = g as u8;
+        c[2] = r as u8;
+    }
+    Some((Img { w: ow, h: oh, px: rgba }, w, h))
 }

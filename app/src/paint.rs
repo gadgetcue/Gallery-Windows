@@ -4,10 +4,10 @@ use crate::gfx::{rot_scale, Al, C, R};
 use crate::store;
 use std::time::Instant;
 
-const SEGS: [(&str, &str); 4] = [("Years", "years"), ("Months", "months"), ("Days", "days"), ("All Photos", "all")];
+pub const SEGS: [(&str, &str); 4] = [("Years", "years"), ("Months", "months"), ("Days", "days"), ("All Photos", "all")];
 
 impl App {
-    fn ease(&mut self, key: Hit, target: f32, dur: f32, dt: f32) -> f32 {
+    pub(crate) fn ease(&mut self, key: Hit, target: f32, dur: f32, dt: f32) -> f32 {
         let cur = *self.anims.get(&key).unwrap_or(&0.0);
         let step = if dur <= 0.0 { 1.0 } else { dt / dur };
         let v = if cur < target { (cur + step).min(target) } else { (cur - step).max(target) };
@@ -22,11 +22,11 @@ impl App {
         v
     }
 
-    fn hit(&mut self, r: R, h: Hit) {
+    pub(crate) fn hit(&mut self, r: R, h: Hit) {
         self.hits.push((r, h));
     }
 
-    fn capsule(&self, r: R) {
+    pub(crate) fn capsule(&self, r: R) {
         let p = self.pal;
         self.g.shadow(r, r.h / 2.0, 1.0, 4.0, p.shadow);
         self.g.rr(r, r.h / 2.0, p.pill);
@@ -34,7 +34,7 @@ impl App {
     }
 
     /// 32x28 icon pill. Returns nothing; registers its hit when enabled.
-    fn icon_pill(&mut self, r: R, icon: &'static str, hit: Hit, on: bool, enabled: bool, dt: f32) {
+    pub(crate) fn icon_pill(&mut self, r: R, icon: &'static str, hit: Hit, on: bool, enabled: bool, dt: f32) {
         let p = self.pal;
         if enabled {
             self.hit(r, hit.clone());
@@ -97,6 +97,14 @@ impl App {
         } else {
             self.scroll = self.scroll_to;
         }
+        if self.side_sc.step(dt) {
+            self.animating = true;
+        }
+        self.poll_cleanup();
+        if crate::dups::READY.swap(false, std::sync::atomic::Ordering::Relaxed) && self.view == "dups" {
+            self.list_dirty = true;
+            self.relayout();
+        }
         self.hits.clear();
         let p = self.pal;
         self.g.begin(p.bg);
@@ -132,6 +140,7 @@ impl App {
                 crate::whatsnew::paint(self, dt);
             }
         }
+        crate::toolbar::paint_tip(self);
         self.paint_toast();
         self.paint_caption(dt);
         if !self.g.end() {
@@ -247,6 +256,18 @@ impl App {
                             }
                         }
                         self.hit(tr, Hit::Tile(i));
+                        // Clean Up preview: label every copy Keep or Remove (removed ones are dimmed)
+                        let mark = self.cleanup.as_ref().map(|r| (r.contains(&i), self.cleanup_prot.contains(&i)));
+                        if let Some((rem, prot)) = mark {
+                            if rem {
+                                self.g.rr(tr, 6.0, p.bg.a(0.55));
+                            }
+                            let (label, col) = if rem { ("Remove", C::hex(0xFF3B30)) } else if prot { ("Protected", p.accent) } else { ("Keep", C::hex(0x30A050)) };
+                            let tw = self.g.text_w(label, 11.0, 600) + 18.0;
+                            let br = R::new(tr.x + 6.0, tr.y + 6.0, tw, 20.0);
+                            self.g.rr(br, 10.0, col);
+                            self.g.text(label, br, 11.0, 600, C::hex(0xFFFFFF), Al::C);
+                        }
                         let sel = self.sel.contains(&i);
                         if sel {
                             self.g.rr(tr, 6.0, p.accent.a(0.1));
@@ -260,7 +281,7 @@ impl App {
                             self.g.icon("heart", tr.x + 15.0, tr.b() - 14.0, 16.0, C(0.0, 0.0, 0.0, 0.25), 2.6, None);
                             self.g.icon("heart", tr.x + 15.0, tr.b() - 14.0, 16.0, C::hex(0xFFFFFF), 1.4, Some(C::hex(0xFFFFFF)));
                         }
-                        if hov {
+                        if hov && self.cleanup.is_none() {
                             self.g.rr(tr, 6.0, C(1.0, 1.0, 1.0, 0.05));
                             for (k, (ic, hx)) in [("heart", tr.x + 6.0), ("trash", tr.r() - 32.0)].into_iter().enumerate() {
                                 let br = R::new(hx, tr.y + 6.0, 26.0, 26.0);
@@ -272,6 +293,112 @@ impl App {
                                 self.hit(br, hh);
                             }
                         }
+                    }
+                }
+                Row::Dirs { h, items, .. } => {
+                    for (t, x, w) in items {
+                        let cov = self.photos.get(t.cover).map(|ph| (ph.path.clone(), ph.ar));
+                        let ih = h - 46.0;
+                        if !visible {
+                            if let Some((cp, ar)) = &cov {
+                                if !self.thumbs.contains_key(cp) {
+                                    prefetch.push((cp.clone(), self.thumb_px_cover(*w, ih, *ar)));
+                                }
+                            }
+                            continue;
+                        }
+                        let r0 = R::new(cr.x + x, ry, *w, *h);
+                        let hk = Hit::Dir(t.path.clone());
+                        let hv = self.ease(hk.clone(), if self.hover.as_ref() == Some(&hk) { 1.0 } else { 0.0 }, 0.12, dt);
+                        if hv > 0.0 {
+                            self.g.rr(R::new(r0.x - 6.0, r0.y - 6.0, r0.w + 12.0, r0.h + 6.0), 14.0, p.hover.a(hv));
+                        }
+                        // a folder "stack": two offset sheets behind the cover
+                        let ir = R::new(r0.x, r0.y + 8.0, r0.w, ih - 8.0);
+                        self.g.rr(R::new(ir.x + 16.0, r0.y, ir.w - 32.0, 12.0), 6.0, p.card.lerp(p.text, 0.08));
+                        self.g.rr(R::new(ir.x + 8.0, r0.y + 4.0, ir.w - 16.0, 12.0), 7.0, p.card.lerp(p.text, 0.04));
+                        self.g.rr(ir, 10.0, p.card);
+                        if let Some((cp, ar)) = cov {
+                            let px = self.thumb_px_cover(ir.w, ir.h, ar);
+                            if self.want_thumb(&cp, px, want) {
+                                if let Some(tb) = self.thumbs.get(&cp) {
+                                    if tb.bmp.w > 1 {
+                                        self.g.image_rr(&tb.bmp, ir, 10.0);
+                                    }
+                                }
+                            }
+                        }
+                        let badge = R::new(ir.x + 8.0, ir.b() - 34.0, 26.0, 26.0);
+                        self.g.rr(badge, 8.0, C(0.0, 0.0, 0.0, 0.45));
+                        self.g.icon("folder", badge.cx(), badge.cy(), 16.0, C::hex(0xFFFFFF), 1.5, None);
+                        self.g.text(&t.name, R::new(r0.x + 2.0, ir.b() + 6.0, r0.w - 4.0, 20.0), 13.5, 600, p.text, Al::L);
+                        let n = t.count;
+                        self.g.text(&format!("{} photo{}", n, if n == 1 { "" } else { "s" }), R::new(r0.x + 2.0, ir.b() + 25.0, r0.w - 4.0, 16.0), 11.5, 400, p.sub, Al::L);
+                        self.hit(r0, hk);
+                    }
+                }
+                Row::Line { h, i, .. } => {
+                    let i = *i;
+                    let Some(ph) = self.photos.get(i) else { continue };
+                    let path = ph.path.clone();
+                    let px = self.thumb_px_cover(36.0, 36.0, ph.ar);
+                    if !visible {
+                        if !self.thumbs.contains_key(&path) {
+                            prefetch.push((path, px));
+                        }
+                        continue;
+                    }
+                    let (name, fav, size, wh, mt, dir) = (ph.name.clone(), ph.fav, ph.size, (ph.w, ph.h), ph.mtime, parent_dir(&ph.path));
+                    let dt_s = { let d = ph.dt; format!("{} {} {}, {}", d.d, &store::MONTHS[(d.m.max(1) - 1) as usize % 12][..3], d.y, d.hm()) };
+                    let _ = mt;
+                    let rr = R::new(cr.x + 8.0, ry + 1.0, cr.w - 16.0, h - 2.0);
+                    let sel = self.sel.contains(&i);
+                    let hov = matches!(self.hover, Some(Hit::Tile(k)) | Some(Hit::TileFav(k)) if k == i);
+                    if sel {
+                        self.g.rr(rr, 8.0, p.accent.a(if p.dark { 0.24 } else { 0.14 }));
+                    } else if hov {
+                        self.g.rr(rr, 8.0, p.hover);
+                    }
+                    self.hit(rr, Hit::Tile(i));
+                    let tr = R::new(cr.x + 16.0, ry + 4.0, 36.0, 36.0);
+                    self.g.rr(tr, 6.0, p.card);
+                    if self.want_thumb(&path, px, want) {
+                        if let Some(t) = self.thumbs.get(&path) {
+                            if t.bmp.w > 1 {
+                                self.g.image_rr(&t.bmp, tr, 6.0);
+                            }
+                        }
+                    }
+                    self.hit(tr, Hit::Tile(i)); // the viewer opens out of the thumbnail
+                    for (id, _, x, w) in list_cols(cr.w) {
+                        let c = R::new(cr.x + x, ry, w - 12.0, *h);
+                        match id {
+                            "name" => {
+                                let nr = R::new(c.x + 48.0, c.y, c.w - 48.0 - if fav { 22.0 } else { 0.0 }, c.h);
+                                self.g.text(&name, nr, 13.0, if sel { 600 } else { 400 }, p.text, Al::L);
+                                if fav {
+                                    let nw = self.g.text_w(&name, 13.0, 400).min(nr.w);
+                                    self.g.icon("heart", nr.x + nw + 13.0, c.cy(), 12.0, p.accent, 1.4, Some(p.accent));
+                                }
+                            }
+                            "date" => self.g.text(&dt_s, c, 12.5, 400, p.sub, Al::L),
+                            "size" => self.g.text(&human_size(size), c, 12.5, 400, p.sub, Al::Rt),
+                            "dims" => self.g.text(&if wh.0 > 1 { format!("{} \u{00D7} {}", wh.0, wh.1) } else { String::new() }, c, 12.5, 400, p.sub, Al::L),
+                            _ => self.g.text(&dir, c, 12.5, 400, p.faint, Al::L),
+                        }
+                    }
+                    // hover: a heart button at the end of the name column toggles the favourite
+                    let fh = Hit::TileFav(i);
+                    if hov || self.hover.as_ref() == Some(&fh) {
+                        let nc = list_cols(cr.w)[0];
+                        let br = R::new(cr.x + nc.2 + nc.3 - 40.0, ry + h / 2.0 - 13.0, 26.0, 26.0);
+                        let over = self.hover.as_ref() == Some(&fh);
+                        self.g.ellipse(br.cx(), br.cy(), 13.0, if over { p.hover.lerp(p.text, 0.08) } else { p.hover });
+                        self.g.icon("heart", br.cx(), br.cy(), 14.0, if fav { p.accent } else { p.sub }, 1.5, if fav { Some(p.accent) } else { None });
+                        self.hit(br, fh);
+                    }
+                    if !sel {
+                        self.g.fill(R::new(cr.x + 68.0, ry + h - 0.5, cr.w - 84.0, 1.0), p.line.a(0.6));
                     }
                 }
                 Row::Cards { h, year, cards, .. } => {
@@ -340,6 +467,72 @@ impl App {
             }
         }
         self.rows = rows;
+        if self.eff_mode() == "list" && !self.list.is_empty() {
+            // sticky column header; click sorts, click again flips the order
+            let hr = R::new(cr.x, cr.y, cr.w, LIST_HDR);
+            self.g.fill(hr, p.bg);
+            self.g.fill(R::new(cr.x + 16.0, hr.b() - 1.0, cr.w - 32.0, 1.0), p.line);
+            for (id, label, x, w) in list_cols(cr.w) {
+                let (lx, lw) = if id == "name" { (x + 48.0, w - 48.0) } else { (x, w - 12.0) };
+                let c = R::new(cr.x + lx, cr.y, lw, LIST_HDR);
+                let on = self.s.sort == id;
+                let hk = Hit::Sort(id);
+                let hv = self.hover.as_ref() == Some(&hk);
+                let col = if on || hv { p.text } else { p.sub };
+                let txt = if on { format!("{} {}", label, if self.s.sort_desc { "\u{2193}" } else { "\u{2191}" }) } else { label.to_string() };
+                let al = if id == "size" { Al::Rt } else { Al::L };
+                self.g.text(&txt, c, 11.5, 600, col, al);
+                self.hit(c, hk);
+            }
+        }
+        if self.view == "dups" && !self.dup_idx.is_empty() {
+            // summary bar, pinned to the top of the content, with the clean-up controls
+            let by = cr.y + 8.0;
+            self.g.fill(R::new(cr.x, cr.y, cr.w, 48.0), p.bg);
+            self.g.fill(R::new(cr.x + 16.0, cr.y + 47.0, cr.w - 32.0, 1.0), p.line);
+            let (run, rdone, rtotal) = self.clean_run.lock().map(|g| (g.running, g.done, g.total)).unwrap_or((false, 0, 0));
+            let mut btns: Vec<(&'static str, String, Option<C>, f32)> = Vec::new();
+            let text = if self.cleanup.is_some() {
+                let (keep, rem, bytes) = self.cleanup_summary();
+                if run {
+                    format!("Moving copies to the Recycle Bin\u{2026} {} of {}", rdone.min(rtotal), rtotal)
+                } else {
+                    btns.push(("dupgo", format!("Move {} to Recycle Bin", rem), Some(C::hex(0xFF3B30)), 200.0));
+                    btns.push(("dupcancel", "Cancel".into(), None, 84.0));
+                    format!("Keeping {} \u{00B7} removing {} \u{00B7} frees {} \u{00B7} click a copy to switch it", keep, rem, human_size(bytes))
+                }
+            } else {
+                let extra: usize = self.dup_idx.iter().map(|g| g.len() - 1).sum();
+                let waste: u64 = self.dup_idx.iter().map(|g| self.photos[g[0]].size * (g.len() as u64 - 1)).sum();
+                let (scanning, sd, st) = self.dups.lock().map(|g| (g.running, g.done, g.total)).unwrap_or((false, 0, 0));
+                if !scanning {
+                    btns.push(("dupclean", "Clean Up\u{2026}".into(), Some(p.accent), 112.0));
+                    btns.push(("dupsel", "Select Extra Copies".into(), None, 156.0));
+                }
+                let more = if scanning { format!(" \u{00B7} still comparing ({} of {})", sd.min(st), st) } else { String::new() };
+                format!("{} sets \u{00B7} {} extra cop{} using {}{}", self.dup_idx.len(), extra, if extra == 1 { "y" } else { "ies" }, human_size(waste), more)
+            };
+            let bw: f32 = btns.iter().map(|b| b.3 + 8.0).sum();
+            self.g.text(&text, R::new(cr.x + 16.0, by, (cr.w - 32.0 - bw).max(60.0), 32.0), 13.0, 500, p.text, Al::L);
+            let mut bx = cr.r() - 16.0;
+            for (id, label, fill, w) in btns {
+                let b = R::new(bx - w, by + 1.0, w, 30.0);
+                bx = b.x - 8.0;
+                let hk = Hit::Tb(id);
+                let hv = self.hover.as_ref() == Some(&hk);
+                match fill {
+                    Some(c) => {
+                        self.g.rr(b, 15.0, if hv { c.lerp(C::hex(0xFFFFFF), 0.14) } else { c });
+                        self.g.text(&label, b, 12.5, 500, C::hex(0xFFFFFF), Al::C);
+                    }
+                    None => {
+                        self.g.rr(b, 15.0, if hv { p.hover.lerp(p.text, 0.06) } else { p.hover });
+                        self.g.text(&label, b, 12.5, 500, p.text, Al::C);
+                    }
+                }
+                self.hit(b, hk);
+            }
+        }
         self.g.unclip();
         // queue: visible first, then the screen around it
         for it in prefetch.into_iter().rev() {
@@ -349,8 +542,26 @@ impl App {
             let cx = cr.cx();
             let y0 = cr.y + 120.0;
             self.g.icon("photos", cx, y0 + 28.0, 56.0, p.accent, 1.6, None);
-            let msg = if self.scanning && self.photos.is_empty() { "Looking for photos\u{2026}" } else if !self.search.is_empty() { "No results." } else { "No photos here yet." };
-            self.g.text(msg, R::new(cr.x, y0 + 66.0, cr.w, 24.0), 14.0, 400, p.sub, Al::C);
+            let msg: String = if self.view == "dups" {
+                let (run, done, total, phase) = self.dups.lock().map(|g| (g.running, g.done, g.total, g.phase)).unwrap_or((false, 0, 0, 1));
+                if run && total > 0 && phase == 2 {
+                    format!("Comparing likely duplicates\u{2026} {} of {}", done.min(total), total)
+                } else if run && total > 0 {
+                    format!("Looking for duplicates\u{2026} checked {} of {} photos", done.min(total), total)
+                } else if run {
+                    "Looking for duplicates\u{2026}".into()
+                } else {
+                    "No duplicates found.".into()
+                }
+            } else if self.scanning && (self.photos.is_empty() || self.view.starts_with("f:")) {
+                "Looking for photos\u{2026}".into()
+            } else if !self.search.is_empty() {
+                "No results.".into()
+            } else {
+                "No photos here yet.".into()
+            };
+            let msg = msg.as_str();
+            self.g.text(msg,R::new(cr.x, y0 + 66.0, cr.w, 24.0), 14.0, 400, p.sub, Al::C);
             if self.search.is_empty() && !self.scanning && matches!(self.view.as_str(), "lib") {
                 let b = R::new(cx - 70.0, y0 + 102.0, 140.0, 30.0);
                 let hv = self.hover == Some(Hit::EmptyAdd);
@@ -389,10 +600,28 @@ impl App {
         self.g.fill(area, p.side);
         self.g.clip(R::new(0.0, TB_H, sw, (self.h - TB_H - 92.0).max(0.0)));
         let x0 = sw - SIDE_W;
-        let mut y = TB_H + 4.0;
-        let sec = |me: &mut App, t: &str, y: &mut f32| {
-            me.g.text(t, R::new(x0 + 18.0, *y + 8.0, 160.0, 18.0), 11.5, 600, p.faint, Al::L);
+        let list_b = self.h - 92.0;
+        let y_top = TB_H + 4.0;
+        let mut y = y_top - self.side_sc.pos.round();
+        // section header: click to fold it away (remembered in settings); returns whether it's open
+        let sec = |me: &mut App, key: &'static str, t: &str, y: &mut f32, extra: f32| -> bool {
+            let open = !me.s.collapsed.iter().any(|c| c == key);
+            let hr = R::new(x0 + 10.0, *y + 2.0, SIDE_W - 20.0 - extra, 26.0);
+            let hk = Hit::SideSec(key);
+            let hv = me.ease(hk.clone(), if me.hover.as_ref() == Some(&hk) { 1.0 } else { 0.0 }, 0.12, dt);
+            let col = p.faint.lerp(p.text, hv * 0.6);
+            me.g.text(t, R::new(x0 + 18.0, *y + 8.0, 160.0, 18.0), 11.5, 600, col, Al::L);
+            let tw = me.g.text_w(t, 11.5, 600);
+            // chevron: always shown when folded, otherwise on hover
+            let ca = if open { hv } else { 1.0 };
+            if ca > 0.01 {
+                me.g.icon(if open { "chevD" } else { "chevR" }, x0 + 18.0 + tw + 10.0, *y + 17.0, 11.0, p.faint.a(ca), 1.6, None);
+            }
+            if hr.b() > TB_H && hr.y < list_b {
+                me.hit(hr, hk);
+            }
             *y += 28.0;
+            open
         };
         let row = |me: &mut App, v: String, icon: &'static str, label: &str, count: Option<usize>, cover: Option<String>, y: &mut f32, want: &mut Vec<(String, u32)>| {
             let r = R::new(x0 + 10.0, *y, SIDE_W - 20.0, 32.0);
@@ -422,39 +651,117 @@ impl App {
             if let Some(n) = count {
                 me.g.text(&n.to_string(), R::new(r.r() - 40.0, r.y, 32.0, r.h), 11.5, 400, p.faint, Al::Rt);
             }
-            me.hit(r, hit);
+            if r.b() > TB_H && r.y < list_b {
+                me.hit(r, hit);
+            }
             *y += 32.0;
         };
-        sec(self, "Library", &mut y);
-        row(self, "lib".into(), "photos", "Library", None, None, &mut y, want);
-        row(self, "fav".into(), "heart", "Favorites", None, None, &mut y, want);
-        row(self, "recent".into(), "clock", "Recents", None, None, &mut y, want);
-        sec(self, "Media Types", &mut y);
-        row(self, "shots".into(), "shot", "Screenshots", None, None, &mut y, want);
-        row(self, "anim".into(), "anim", "Animated", None, None, &mut y, want);
+        let plus = |me: &mut App, hk: Hit, sy: f32| {
+            let add = R::new(x0 + SIDE_W - 40.0, sy + 4.0, 26.0, 24.0);
+            let ah = me.hover.as_ref() == Some(&hk);
+            if ah {
+                me.g.rr(add, 8.0, p.hover);
+            }
+            me.g.icon("plus", add.cx(), add.cy(), 15.0, if ah { p.text } else { p.sub }, 1.5, None);
+            if add.b() > TB_H && add.y < list_b {
+                me.hit(add, hk);
+            }
+        };
+        if sec(self, "library", "Library", &mut y, 0.0) {
+            row(self, "lib".into(), "photos", "Library", None, None, &mut y, want);
+            row(self, "fav".into(), "heart", "Favorites", Some(self.favs.len()).filter(|n| *n > 0), None, &mut y, want);
+            row(self, "recent".into(), "clock", "Recents", None, None, &mut y, want);
+        }
+        if sec(self, "media", "Media Types", &mut y, 0.0) {
+            row(self, "shots".into(), "shot", "Screenshots", None, None, &mut y, want);
+            row(self, "anim".into(), "anim", "Animated", None, None, &mut y, want);
+        }
         // folders
         let fy = y;
-        sec(self, "Folders", &mut y);
-        let add = R::new(x0 + SIDE_W - 40.0, fy + 4.0, 26.0, 24.0);
-        let ah = self.hover == Some(Hit::SideAdd);
-        if ah {
-            self.g.rr(add, 8.0, p.hover);
-        }
-        self.g.icon("plus", add.cx(), add.cy(), 15.0, if ah { p.text } else { p.sub }, 1.5, None);
-        self.hit(add, Hit::SideAdd);
-        for f in self.s.folders.clone() {
+        let open = sec(self, "folders", "Folders", &mut y, 34.0);
+        plus(self, Hit::SideAdd, fy);
+        let drives = self.drive_list();
+        for f in if open { self.s.folders.clone() } else { vec![] } {
+            if drives.iter().any(|d| d.0.eq_ignore_ascii_case(&f)) {
+                continue; // whole drives live in the Drives section
+            }
             let cover = self.covers.get(&f).cloned().flatten();
             let name = folder_name(&f);
             row(self, format!("f:{}", f), "folder", &name, None, cover, &mut y, want);
         }
-        if !self.s.albums.is_empty() {
-            sec(self, "Albums", &mut y);
+        if !drives.is_empty() && sec(self, "drives", "Drives", &mut y, 0.0) {
+            for (root, label, free, _total, _rem) in &drives {
+                let r = R::new(x0 + 10.0, y, SIDE_W - 20.0, 32.0);
+                let v = format!("f:{}", root);
+                let hk = Hit::Drive(root.clone());
+                let active = self.view.eq_ignore_ascii_case(&v);
+                let added = self.s.folders.iter().any(|f| f.eq_ignore_ascii_case(root));
+                let hv = self.ease(hk.clone(), if self.hover.as_ref() == Some(&hk) { 1.0 } else { 0.0 }, 0.12, dt);
+                if active {
+                    self.g.rr(r, 8.0, p.accent.a(if p.dark { 0.2 } else { 0.13 }));
+                } else if hv > 0.0 {
+                    self.g.rr(r, 8.0, p.hover.a(hv));
+                }
+                self.g.icon("drive", r.x + 18.0, r.cy(), 18.0, if added || active { p.accent } else { p.sub }, 1.5, None);
+                let letter = root.trim_end_matches('\\');
+                let free_s = format!("{} free", human_size(*free).replace(".0 ", " "));
+                let fw = self.g.text_w(&free_s, 11.0, 400) + 4.0;
+                // shorten the label, never the drive letter
+                let avail = r.w - 36.0 - fw - 8.0;
+                let mut lab = label.clone();
+                let mut t = format!("{} ({})", lab, letter);
+                while self.g.text_w(&t, 13.0, if active { 600 } else { 400 }) > avail && lab.chars().count() > 1 {
+                    lab.pop();
+                    t = format!("{}\u{2026} ({})", lab.trim_end(), letter);
+                }
+                self.g.text(&t, R::new(r.x + 36.0, r.y, avail + 6.0, r.h), 13.0, if active { 600 } else { 400 }, if active { p.accent } else { p.text }, Al::L);
+                self.g.text(&free_s, R::new(r.r() - fw - 6.0, r.y, fw, r.h), 11.0, 400, p.faint, Al::Rt);
+                if r.b() > TB_H && r.y < list_b {
+                    self.hit(r, hk);
+                }
+                y += 32.0;
+            }
+        }
+        let ay = y;
+        let open = sec(self, "albums", "Albums", &mut y, 34.0);
+        plus(self, Hit::Tb("newalbum"), ay);
+        if open {
+            if self.s.albums.is_empty() {
+                let r = R::new(x0 + 10.0, y, SIDE_W - 20.0, 32.0);
+                let hk = Hit::Tb("newalbum");
+                let hv = self.ease(Hit::Set("side-newalbum"), if self.hover.as_ref() == Some(&hk) && r.contains(self.mx, self.my) { 1.0 } else { 0.0 }, 0.12, dt);
+                if hv > 0.0 {
+                    self.g.rr(r, 8.0, p.hover.a(hv));
+                }
+                self.g.icon("album", r.x + 18.0, r.cy(), 18.0, p.sub, 1.5, None);
+                self.g.text("New Album\u{2026}", R::new(r.x + 36.0, r.y, r.w - 40.0, r.h), 13.0, 400, p.sub, Al::L);
+                if r.b() > TB_H && r.y < list_b {
+                    self.hit(r, hk);
+                }
+                y += 32.0;
+            }
             for (n, l) in self.s.albums.clone() {
                 row(self, format!("a:{}", n), "album", &n, Some(l.len()), None, &mut y, want);
             }
         }
-        sec(self, "Utilities", &mut y);
-        row(self, "hidden".into(), "eyeoff", "Hidden", None, None, &mut y, want);
+        if sec(self, "utilities", "Utilities", &mut y, 0.0) {
+            row(self, "dups".into(), "copy", "Duplicates", None, None, &mut y, want);
+            row(self, "hidden".into(), "eyeoff", "Hidden", None, None, &mut y, want);
+        }
+        // scrolling when the folders, drives and albums outgrow the window
+        let view = R::new(x0, TB_H, SIDE_W, (list_b - TB_H).max(0.0));
+        let content_h = y + self.side_sc.pos.round() - TB_H + 8.0;
+        self.side_sc.extent(content_h, view);
+        if self.side_sc.max > 0.0 {
+            let near = self.mx < sw && self.my > TB_H && self.my < list_b;
+            let hot = self.side_sc.drag.is_some() || self.hover == Some(Hit::SideSb);
+            if near || hot {
+                let t = self.side_sc.thumb();
+                let w = if hot { 7.0 } else { 4.0 };
+                self.g.rr(R::new(sw - 3.0 - w, t.y, w, t.h), w / 2.0, p.text.a(if hot { 0.4 } else { 0.22 }));
+                self.hit(R::new(sw - 12.0, view.y, 12.0, view.h), Hit::SideSb);
+            }
+        }
         self.g.unclip();
         // pinned footer: Settings and About Gallery
         let fy = self.h - 92.0;
@@ -490,103 +797,7 @@ impl App {
     }
 
     fn paint_toolbar(&mut self, dt: f32) {
-        let p = self.pal;
-        let band = R::new(0.0, 0.0, self.w, TB_H);
-        self.g.fill(band, p.toolbar);
-        self.hit(band, Hit::Drag);
-        if self.lb.is_some() {
-            return;
-        }
-        let cy = TITLE_H + 2.0 + 18.0;
-        let cap_y = cy - 17.0;
-        // left: navigation capsule
-        let drilled = self.drill_y.is_some();
-        let nb = if drilled { 2 } else { 1 };
-        let nav = R::new(14.0, cap_y, 32.0 * nb as f32 + 8.0, 34.0);
-        self.capsule(nav);
-        self.icon_pill(R::new(nav.x + 4.0, cap_y + 3.0, 32.0, 28.0), "sidebar", Hit::Tb("sidebar"), self.s.sidebar, true, dt);
-        if drilled {
-            self.icon_pill(R::new(nav.x + 36.0, cap_y + 3.0, 32.0, 28.0), "chevL", Hit::Tb("back"), false, true, dt);
-        }
-        // right side, laid out right-to-left
-        let mut rx = self.w - 14.0;
-        let narrow = self.w < 980.0;
-        let sw = if narrow { 150.0 } else { 218.0 };
-        let search = R::new(rx - sw, cap_y, sw, 34.0);
-        rx = search.x - 10.0;
-        self.capsule(search);
-        self.g.icon("search", search.x + 15.0, search.cy(), 14.0, p.faint, 1.5, None);
-        self.edit_rect = R::new(search.x + 28.0, search.y + 1.0, search.w - 28.0 - 26.0, search.h - 2.0);
-        if !self.search.is_empty() {
-            let xr = R::new(search.r() - 24.0, search.cy() - 10.0, 20.0, 20.0);
-            let hv = self.hover == Some(Hit::Tb("clear"));
-            self.g.icon("x", xr.cx(), xr.cy(), 13.0, if hv { p.text } else { p.faint }, 1.6, None);
-            self.hit(xr, Hit::Tb("clear"));
-        }
-        crate::win::place_edit(self);
-        // tools capsule
-        let tools: [(&'static str, &'static str); 4] = [("refresh", "refresh"), ("minus", "zoomout"), ("plus", "zoomin"), ("moon", "theme")];
-        let tw = 32.0 * tools.len() as f32 + 8.0;
-        let tr = R::new(rx - tw, cap_y, tw, 34.0);
-        rx = tr.x - 10.0;
-        self.capsule(tr);
-        for (k, (ic, id)) in tools.iter().enumerate() {
-            let on = *id == "theme" && self.theme_pop;
-            let en = match *id {
-                "zoomout" => self.s.zoom > 120.5,
-                "zoomin" => self.s.zoom < 419.5,
-                _ => true,
-            };
-            self.icon_pill(R::new(tr.x + 4.0 + 32.0 * k as f32, cap_y + 3.0, 32.0, 28.0), ic, Hit::Tb(id), on, en, dt);
-        }
-        // segmented
-        let labels: Vec<(f32, &'static str, &'static str)> = SEGS.iter().map(|(l, m)| (self.g.text_w(l, 12.5, 500) + 22.0, *l, *m)).collect();
-        let segw: f32 = labels.iter().map(|l| l.0).sum::<f32>() + 8.0;
-        let show_seg = rx - segw > nav.r() + 70.0;
-        let mut title_r = rx;
-        if show_seg {
-            let sr = R::new(rx - segw, cap_y, segw, 34.0);
-            title_r = sr.x - 10.0;
-            self.capsule(sr);
-            let cur = self.eff_mode().to_string();
-            let mut x = sr.x + 4.0;
-            let mut target = (x, labels[0].0);
-            for (w, l, m) in &labels {
-                if *m == cur {
-                    target = (x, *w);
-                }
-                x += w;
-            }
-            if !self.seg_init {
-                self.seg_x = target.0;
-                self.seg_w = target.1;
-                self.seg_init = true;
-            }
-            let k = 1.0 - (-dt / 0.05).exp();
-            if (self.seg_x - target.0).abs() > 0.3 || (self.seg_w - target.1).abs() > 0.3 {
-                self.seg_x += (target.0 - self.seg_x) * k;
-                self.seg_w += (target.1 - self.seg_w) * k;
-                self.animating = true;
-            } else {
-                self.seg_x = target.0;
-                self.seg_w = target.1;
-            }
-            self.g.rr(R::new(self.seg_x, cap_y + 3.0, self.seg_w, 28.0), 14.0, p.seg);
-            let mut x = sr.x + 4.0;
-            for (w, l, m) in labels {
-                let r = R::new(x, cap_y + 3.0, w, 28.0);
-                let hk = Hit::Seg(m);
-                let hv = self.ease(hk.clone(), if self.hover.as_ref() == Some(&hk) { 1.0 } else { 0.0 }, 0.1, dt);
-                let c = if m == cur { p.text } else { p.sub.lerp(p.text, hv) };
-                self.g.text(l, r, 12.5, 500, c, Al::C);
-                self.hit(r, hk);
-                x += w;
-            }
-        }
-        // title
-        let t = self.title();
-        let tx = nav.r() + 12.0;
-        self.g.text(&t, R::new(tx, cap_y, (title_r - tx).max(0.0), 34.0), 16.0, 700, p.text, Al::L);
+        crate::toolbar::paint(self, dt);
     }
 
     fn paint_caption(&mut self, dt: f32) {
@@ -918,7 +1129,8 @@ impl App {
         self.g.text("Cancel", ca, 13.0, 500, p.text, Al::C);
         let ho = self.hover == Some(Hit::PromptOk);
         self.g.rr(ok, 8.0, if ho { p.accent.lerp(C::hex(0xFFFFFF), 0.12) } else { p.accent });
-        self.g.text("Create", ok, 13.0, 500, C::hex(0xFFFFFF), Al::C);
+        let okl = if title == "Rename Album" { "Rename" } else { "Create" };
+        self.g.text(okl, ok, 13.0, 500, C::hex(0xFFFFFF), Al::C);
         self.hit(ca, Hit::PromptCancel);
         self.hit(ok, Hit::PromptOk);
     }
@@ -962,4 +1174,42 @@ pub fn sheet_scrollbar(a: &mut App, wn: bool) {
     let w = if hot { 8.0 } else { 5.0 };
     a.g.rr(R::new(sc.track.r() - 3.0 - w, t.y, w, t.h), w / 2.0, a.pal.text.a(if hot { 0.45 } else { 0.28 }));
     a.hits.push((sc.track, Hit::Set(key)));
+}
+
+/// List-view columns: (sort key, header, x from the content's left edge, width). Narrow windows drop the
+/// folder, then the dimensions column; the name column takes what is left.
+pub fn list_cols(w: f32) -> Vec<(&'static str, &'static str, f32, f32)> {
+    let mut fixed: Vec<(&'static str, &'static str, f32)> = vec![("date", "Date", 170.0), ("size", "Size", 96.0)];
+    if w >= 640.0 {
+        fixed.push(("dims", "Dimensions", 120.0));
+    }
+    if w >= 860.0 {
+        fixed.push(("folder", "Folder", (w * 0.22).clamp(160.0, 320.0)));
+    }
+    let used: f32 = fixed.iter().map(|f| f.2).sum();
+    let name_w = (w - 32.0 - used).max(120.0);
+    let mut v = vec![("name", "Name", 16.0, name_w)];
+    let mut x = 16.0 + name_w;
+    for (id, l, fw) in fixed {
+        let x0 = if id == "size" { x } else { x + 16.0 };
+        v.push((id, l, x0, fw));
+        x += fw;
+    }
+    v
+}
+
+pub fn human_size(b: u64) -> String {
+    let f = b as f64;
+    if f >= 1e9 {
+        format!("{:.1} GB", f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.1} MB", f / 1e6)
+    } else {
+        format!("{:.0} KB", (f / 1e3).max(1.0))
+    }
+}
+
+fn parent_dir(p: &str) -> String {
+    let d = p.rsplit_once('\\').map(|t| t.0).unwrap_or("");
+    if d.len() <= 2 { format!("{}\\", d) } else { crate::app::folder_name(d) }
 }

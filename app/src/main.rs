@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod about;
+mod dups;
 mod app;
 mod editor;
 mod gfx;
@@ -13,6 +14,7 @@ mod sys;
 mod thumbs;
 mod mscroll;
 mod settings;
+mod toolbar;
 mod tour;
 mod whatsnew;
 mod win;
@@ -45,12 +47,20 @@ fn main() {
     if install::handle(&args) {
         return;
     }
+    if let Ok(d) = std::env::var("GALLERY_SCANTEST") {
+        let t = std::time::Instant::now();
+        let mut out = Vec::new();
+        store::scan_dir(std::path::Path::new(&d), true, 0, &mut out);
+        eprintln!("scanned {} files in {:?}", out.len(), t.elapsed());
+        return;
+    }
     let file = args.iter().find(|a| !a.starts_with('-') && !a.starts_with('/') && std::path::Path::new(a).is_file()).map(|a| std::path::absolute(a).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a.clone()));
 
     unsafe {
         // single instance: hand the file to the running window and quit
         let _mutex = CreateMutexW(None, true, w!("GadgetCue.Gallery.Single"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // a test copy with its own data folder runs beside the real one
+        if GetLastError() == ERROR_ALREADY_EXISTS && std::env::var_os("GALLERY_DATA").is_none() {
             for _ in 0..20 {
                 if let Ok(h) = FindWindowW(win::CLASS, None) {
                     let mut pid = 0u32;
@@ -87,7 +97,7 @@ fn main() {
         // the library index loads on its own thread while the window and renderer come up
         let index_th = if file.is_none() {
             let folders = s.folders.clone();
-            Some(std::thread::spawn(move || { perf::mark("index thread start"); let r = store::load_index(&folders); perf::mark("index parsed"); let v = r.into_iter().map(|(p, m, sz, a)| store::Photo::new(p, m, sz, a)).collect::<Vec<_>>(); perf::mark("index photos built"); v }))
+            Some(std::thread::spawn(move || { perf::mark("index thread start"); let r = store::load_index(&folders); perf::mark("index parsed"); let v = r.into_iter().map(store::photo_from).collect::<Vec<_>>(); perf::mark("index photos built"); v }))
         } else {
             None
         };
@@ -150,6 +160,7 @@ fn main() {
         let a = win::app().unwrap();
         a.software |= soft_pref;
         a.apply_theme();
+        a.load_drives();
         thumbs::set_window(hwnd);
         perf::mark("app state + theme");
         win::create_search(a);
